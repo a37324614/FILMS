@@ -1,0 +1,177 @@
+package com.example.films
+
+import android.graphics.Bitmap
+import android.net.Uri
+import androidx.compose.ui.graphics.Color
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+enum class FilmCategory(val label: String) {
+    ALL("全部"),
+    NEG("负片"),
+    SLIDE("反转片"),
+    BW("黑白"),
+    INSTANT("拍立得"),
+    CREATIVE("创意")
+}
+
+enum class FlashMode(val toastText: String) {
+    OFF("闪光灯：关"),
+    ON("闪光灯：开"),
+    AUTO("闪光灯：自动");
+
+    fun next(): FlashMode = entries[(ordinal + 1) % entries.size]
+}
+
+enum class AspectRatioMode(val label: String, val ratio: Float) {
+    R3_4("3:4", 3f / 4f),
+    R1_1("1:1", 1f),
+    R9_16("9:16", 9f / 16f),
+    R4_3("4:3", 4f / 3f);
+
+    fun next(): AspectRatioMode = entries[(ordinal + 1) % entries.size]
+}
+
+data class FilmSpec(
+    val lutId: String,
+    val brand: String,
+    val name: String,
+    val iso: Int,
+    val category: FilmCategory,
+    val c1: Color,
+    val c2: Color,
+    val c3: Color,
+    val grain: Float,
+    val leak: Float,
+    val vignette: Float,
+    val isPack: Boolean = false,
+    val isPolaroidFrame: Boolean = false,
+    val shutterColor: Color? = null,
+    // ===== 类 Dazz 光学与曝光配方 =====
+    val halation: Float = 0.15f,
+    val bloom: Float = 0.20f,
+    val chromaticAberration: Float = 0.15f,
+    val fadeBlack: Float = 0.03f,
+    val evBias: Float = -0.3f
+) {
+    val activeShutterColor: Color get() = shutterColor ?: c2
+}
+
+data class CapturedShot(
+    val id: Long = System.currentTimeMillis(),
+    val film: FilmSpec,
+    val ratioMode: AspectRatioMode,
+    val isFrontCamera: Boolean,
+    val showDate: Boolean,
+    val timestamp: Long = System.currentTimeMillis(),
+    val savedUri: Uri? = null,
+    val thumbBitmap: Bitmap? = null,
+    val isFavorite: Boolean = false
+) {
+    fun formattedTime(): String = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(timestamp))
+    fun formattedDateStamp(): String = SimpleDateFormat("''yy MM dd", Locale.getDefault()).format(Date(timestamp))
+}
+data class RetroCamUiState(
+    val selectedFilmIndex: Int = 0,
+    val selectedCategory: FilmCategory = FilmCategory.ALL,
+    val flashMode: FlashMode = FlashMode.OFF,
+    val timerSeconds: Int = 0,
+    val ratioMode: AspectRatioMode = AspectRatioMode.R3_4,
+    val showDate: Boolean = true,
+    val showGrid: Boolean = false,
+    val isFrontCamera: Boolean = false,
+    val remainingExposures: Int = 36,
+    val shots: List<CapturedShot> = emptyList(),
+    val isShooting: Boolean = false,
+    val countdownValue: Int? = null,
+    val flashTrigger: Int = 0,
+    val blinkTrigger: Int = 0,
+    val flipTrigger: Int = 0,
+    val viewerShot: CapturedShot? = null,
+    val toastMessage: String? = null,
+    // ===== 新增：每卷胶片的独立影响度 & 滑动条开关 =====
+    val filmStrengths: Map<String, Float> = emptyMap(),
+    val showStrengthSlider: Boolean = false
+) {
+    val currentFilm: FilmSpec get() = RETRO_FILMS[selectedFilmIndex]
+    val currentStrength: Float get() = filmStrengths[currentFilm.lutId] ?: 1f
+}
+
+val RETRO_FILMS = listOf(
+    FilmSpec(
+        "portra400", "KODAK", "PORTRA 400", 400, FilmCategory.NEG,
+        Color(0xFFF2EDE2), Color(0xFFE8742A), Color(0xFFE8742A),
+        grain = .25f, leak = .15f, vignette = .35f,
+        halation = .18f, bloom = .28f, chromaticAberration = .15f, fadeBlack = .04f, evBias = -0.2f
+    ),
+    FilmSpec(
+        "ektar100", "KODAK", "EKTAR 100", 100, FilmCategory.NEG,
+        Color(0xFFFFCF1F), Color(0xFFE2231A), Color(0xFFFFFFFF),
+        grain = .10f, leak = .10f, vignette = .35f,
+        halation = .22f, bloom = .14f, chromaticAberration = .10f, fadeBlack = .01f, evBias = -0.4f
+    ),
+    FilmSpec(
+        "superia400", "FUJIFILM", "SUPERIA 400", 400, FilmCategory.NEG,
+        Color(0xFF0A7D3B), Color(0xFFF2F2F2), Color(0xFF0A7D3B),
+        grain = .30f, leak = .15f, vignette = .40f,
+        halation = .28f, bloom = .24f, chromaticAberration = .25f, fadeBlack = .05f, evBias = -0.3f
+    ),
+    FilmSpec(
+        "pro400h", "FUJIFILM", "PRO 400H", 400, FilmCategory.NEG,
+        Color(0xFFE7F1EC), Color(0xFF3FA37F), Color(0xFF3FA37F),
+        grain = .20f, leak = .10f, vignette = .30f,
+        halation = .10f, bloom = .36f, chromaticAberration = .12f, fadeBlack = .06f, evBias = +0.3f
+    ),
+    FilmSpec(
+        "vista200", "AGFA", "VISTA 200", 200, FilmCategory.NEG,
+        Color(0xFFD4202B), Color(0xFFF5F5F5), Color(0xFFD4202B),
+        grain = .30f, leak = .35f, vignette = .45f,
+        halation = .38f, bloom = .30f, chromaticAberration = .35f, fadeBlack = .05f, evBias = -0.3f
+    ),
+    FilmSpec(
+        "kodachrome64", "KODAK", "KODACHROME 64", 64, FilmCategory.SLIDE,
+        Color(0xFFFFCC00), Color(0xFFC8102E), Color(0xFFFFFFFF),
+        grain = .15f, leak = .05f, vignette = .45f,
+        halation = .22f, bloom = .15f, chromaticAberration = .15f, fadeBlack = .00f, evBias = -0.5f
+    ),
+    FilmSpec(
+        "velvia50", "FUJIFILM", "VELVIA 50", 50, FilmCategory.SLIDE,
+        Color(0xFF2A2A2E), Color(0xFFD6336C), Color(0xFFFFFFFF),
+        grain = .10f, leak = 0f, vignette = .40f,
+        halation = .12f, bloom = .10f, chromaticAberration = .08f, fadeBlack = .00f, evBias = -0.6f
+    ),
+    FilmSpec(
+        "hp5", "ILFORD", "HP5 PLUS", 400, FilmCategory.BW,
+        Color(0xFF141414), Color(0xFFF2F2F2), Color(0xFF141414),
+        grain = .50f, leak = 0f, vignette = .50f,
+        shutterColor = Color(0xFFEEEEEE),
+        halation = .00f, bloom = .22f, chromaticAberration = .15f, fadeBlack = .05f, evBias = -0.2f
+    ),
+    FilmSpec(
+        "trix400", "KODAK", "TRI-X 400", 400, FilmCategory.BW,
+        Color(0xFFFFCC00), Color(0xFF141414), Color(0xFFFFCC00),
+        grain = .45f, leak = 0f, vignette = .55f,
+        shutterColor = Color(0xFFEEEEEE),
+        halation = .00f, bloom = .25f, chromaticAberration = .20f, fadeBlack = .02f, evBias = -0.4f
+    ),
+    FilmSpec(
+        "polaroid669", "POLAROID", "669", 80, FilmCategory.INSTANT,
+        Color(0xFF1D1D1D), Color(0xFFF2F2F2), Color(0xFF1D1D1D),
+        grain = .20f, leak = .15f, vignette = .35f,
+        isPack = true, isPolaroidFrame = true, shutterColor = Color(0xFFE85A4F),
+        halation = .20f, bloom = .42f, chromaticAberration = .40f, fadeBlack = .08f, evBias = 0.0f
+    ),
+    FilmSpec(
+        "xpro200", "LOMO", "X-PRO 200", 200, FilmCategory.CREATIVE,
+        Color(0xFF151515), Color(0xFF00A6D6), Color(0xFFFFFFFF),
+        grain = .30f, leak = .30f, vignette = .55f,
+        halation = .48f, bloom = .32f, chromaticAberration = .55f, fadeBlack = .03f, evBias = -0.3f
+    ),
+    FilmSpec(
+        "redscale100", "LOMO", "REDSCALE 100", 100, FilmCategory.CREATIVE,
+        Color(0xFF7A0D0D), Color(0xFFFF5A1F), Color(0xFFFFFFFF),
+        grain = .35f, leak = .40f, vignette = .55f,
+        halation = .65f, bloom = .36f, chromaticAberration = .45f, fadeBlack = .04f, evBias = -0.4f
+    )
+)
