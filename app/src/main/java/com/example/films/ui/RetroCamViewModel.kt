@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import android.net.Uri
+import androidx.camera.core.ImageProxy
 import androidx.compose.ui.graphics.Color
 import com.example.films.camera.RetroCameraController
 import com.example.films.data.CubeLutConverter
@@ -24,8 +25,11 @@ import com.example.films.model.FlashMode
 import com.example.films.model.RETRO_FILMS
 import com.example.films.model.RetroCamUiState
 import com.example.films.camera.RetroCamSoundEngine
+import com.example.films.data.ProcessedPhotoResult
 import com.example.films.data.RetroCamSettingsStore
 import com.example.films.model.RetroCamSettings
+import com.example.films.model.FocalLengthPreset
+import com.example.films.model.ShootingMode
 
 class RetroCamViewModel : ViewModel() {
     private val _uiState = MutableStateFlow(RetroCamUiState())
@@ -112,7 +116,8 @@ class RetroCamViewModel : ViewModel() {
             _uiState.update {
                 it.copy(
                     isFrontCamera = !it.isFrontCamera,
-                    zoomRatio = 1f
+                    zoomRatio = 1f,
+                    manualEv = 0f
                 )
             }
         }
@@ -150,38 +155,7 @@ class RetroCamViewModel : ViewModel() {
                     context = context,
                     flashMode = snapshot.flashMode,
                     onCaptured = { imageProxy ->
-                        viewModelScope.launch {
-                            try {
-                                val res = RetroCamPhotoProcessor.developAndSave(
-                                    context = context.applicationContext,
-                                    imageProxy = imageProxy,
-                                    film = snapshot.currentFilm,
-                                    strength = snapshot.currentStrength, // ← 新增这一行
-                                    ratioMode = snapshot.ratioMode,
-                                    isFrontCamera = snapshot.isFrontCamera,
-                                    showDate = snapshot.showDate,
-                                    timestamp = timestamp
-                                )
-                                recordNewShot(
-                                    CapturedShot(
-                                        id = timestamp,
-                                        film = snapshot.currentFilm,
-                                        ratioMode = snapshot.ratioMode,
-                                        isFrontCamera = snapshot.isFrontCamera,
-                                        showDate = snapshot.showDate,
-                                        timestamp = timestamp,
-                                        savedUri = res.savedUri,
-                                        thumbBitmap = res.thumbBitmap
-                                    )
-                                )
-                                showToast(if (res.savedUri != null) "冲洗完成，已存至相册" else "冲洗完成")
-                            } catch (e: Exception) {
-                                Log.e("RetroCam", "胶片冲洗失败", e)
-                                showToast("冲洗失败：${e.localizedMessage ?: "未知错误"}")
-                            } finally {
-                                _uiState.update { it.copy(isShooting = false) }
-                            }
-                        }
+                        handleCapturedProxy(context.applicationContext, imageProxy)
                     },
                     onError = { err ->
                         Log.e("RetroCam", "拍照失败", err)
@@ -493,5 +467,179 @@ class RetroCamViewModel : ViewModel() {
     fun resetZoom(cameraController: RetroCameraController?) {
         val applied = cameraController?.setZoomRatio(1f) ?: 1f
         _uiState.update { it.copy(zoomRatio = applied) }
+    }
+
+    fun adjustManualEv(deltaEv: Float, cameraController: RetroCameraController?) {
+        val next = (_uiState.value.manualEv + deltaEv).coerceIn(-2.0f, 2.0f)
+        val applied = cameraController?.setManualEv(next) ?: next
+        _uiState.update { it.copy(manualEv = applied) }
+    }
+
+    fun resetManualEv(cameraController: RetroCameraController?) {
+        val applied = cameraController?.setManualEv(0f) ?: 0f
+        _uiState.update { it.copy(manualEv = applied) }
+    }
+
+    fun selectFocalPreset(preset: FocalLengthPreset, cameraController: RetroCameraController?) {
+        val applied = cameraController?.setZoomRatio(preset.zoomRatio) ?: preset.zoomRatio
+        if (_uiState.value.settings.shutterSoundEnabled) {
+            RetroCamSoundEngine.playDialTick()
+        }
+        _uiState.update { it.copy(zoomRatio = applied) }
+    }
+
+    fun cycleShootingMode() {
+        val modes = ShootingMode.entries
+        val cur = _uiState.value
+        val next = modes[(modes.indexOf(cur.shootingMode) + 1) % modes.size]
+        cur.stagedFirstBitmap?.recycle()
+        if (cur.settings.shutterSoundEnabled) {
+            RetroCamSoundEngine.playDialTick()
+        }
+        _uiState.update {
+            it.copy(
+                shootingMode = next,
+                stagedFirstBitmap = null,
+                showStrengthSlider = false
+            )
+        }
+        val tip = when (next) {
+            ShootingMode.NORMAL -> "单张模式"
+            ShootingMode.DOUBLE_EXP -> "双重曝光：连拍 2 张融合叠影"
+            ShootingMode.HALF_FRAME -> "半格双联：连拍 2 张拼成双联帧"
+        }
+        showToast(tip)
+    }
+
+    fun cancelStagedShot() {
+        _uiState.value.stagedFirstBitmap?.recycle()
+        _uiState.update { it.copy(stagedFirstBitmap = null) }
+        showToast("已取消第 1 帧，可重新构图")
+    }
+
+    private fun handleCapturedProxy(appCtx: Context, imageProxy: ImageProxy) {
+        viewModelScope.launch {
+            val snap = _uiState.value
+            val ts = System.currentTimeMillis()
+            try {
+                when (snap.shootingMode) {
+                    ShootingMode.NORMAL -> {
+                        val res = RetroCamPhotoProcessor.developAndSave(
+                            context = appCtx,
+                            imageProxy = imageProxy,
+                            film = snap.currentFilm,
+                            strength = snap.currentStrength,
+                            ratioMode = snap.ratioMode,
+                            isFrontCamera = snap.isFrontCamera,
+                            showDate = snap.showDate,
+                            timestamp = ts,
+                            settings = snap.settings
+                        )
+                        recordNewShot(
+                            CapturedShot(
+                                id = ts,
+                                film = snap.currentFilm,
+                                ratioMode = snap.ratioMode,
+                                isFrontCamera = snap.isFrontCamera,
+                                showDate = snap.showDate,
+                                timestamp = ts,
+                                savedUri = res.savedUri,
+                                thumbBitmap = res.thumbBitmap
+                            )
+                        )
+                        showToast(if (res.savedUri != null) "冲洗完成，已存至相册" else "冲洗完成")
+                    }
+
+                    ShootingMode.DOUBLE_EXP -> {
+                        val first = snap.stagedFirstBitmap
+                        if (first == null) {
+                            val raw1 = RetroCamPhotoProcessor.prepareRawFrame(
+                                imageProxy = imageProxy,
+                                targetRatio = snap.ratioMode.ratio,
+                                isFrontCamera = snap.isFrontCamera,
+                                settings = snap.settings
+                            )
+                            _uiState.update { it.copy(stagedFirstBitmap = raw1) }
+                            showToast("第 1 帧已曝光，请构图拍第 2 帧")
+                        } else {
+                            val res = RetroCamPhotoProcessor.mergeDoubleExposureAndSave(
+                                context = appCtx,
+                                firstRaw = first,
+                                secondProxy = imageProxy,
+                                film = snap.currentFilm,
+                                strength = snap.currentStrength,
+                                isFrontCamera = snap.isFrontCamera,
+                                showDate = snap.showDate,
+                                timestamp = ts,
+                                settings = snap.settings
+                            )
+                            first.recycle()
+                            _uiState.update { it.copy(stagedFirstBitmap = null) }
+                            recordNewShot(
+                                CapturedShot(
+                                    id = ts,
+                                    film = snap.currentFilm,
+                                    ratioMode = snap.ratioMode,
+                                    isFrontCamera = snap.isFrontCamera,
+                                    showDate = snap.showDate,
+                                    timestamp = ts,
+                                    savedUri = res.savedUri,
+                                    thumbBitmap = res.thumbBitmap
+                                )
+                            )
+                            showToast("双重曝光冲洗完成")
+                        }
+                    }
+
+                    ShootingMode.HALF_FRAME -> {
+                        val first = snap.stagedFirstBitmap
+                        if (first == null) {
+                            val left = RetroCamPhotoProcessor.developHalfFrameSingle(
+                                context = appCtx,
+                                imageProxy = imageProxy,
+                                film = snap.currentFilm,
+                                strength = snap.currentStrength,
+                                isFrontCamera = snap.isFrontCamera,
+                                settings = snap.settings
+                            )
+                            _uiState.update { it.copy(stagedFirstBitmap = left) }
+                            showToast("左格已拍好（1/2），拍右格拼合双联")
+                        } else {
+                            val res = RetroCamPhotoProcessor.mergeHalfFrameAndSave(
+                                context = appCtx,
+                                leftDeveloped = first,
+                                secondProxy = imageProxy,
+                                film = snap.currentFilm,
+                                strength = snap.currentStrength,
+                                isFrontCamera = snap.isFrontCamera,
+                                showDate = snap.showDate,
+                                timestamp = ts,
+                                settings = snap.settings
+                            )
+                            first.recycle()
+                            _uiState.update { it.copy(stagedFirstBitmap = null) }
+                            recordNewShot(
+                                CapturedShot(
+                                    id = ts,
+                                    film = snap.currentFilm,
+                                    ratioMode = AspectRatioMode.R4_3,
+                                    isFrontCamera = snap.isFrontCamera,
+                                    showDate = snap.showDate,
+                                    timestamp = ts,
+                                    savedUri = res.savedUri,
+                                    thumbBitmap = res.thumbBitmap
+                                )
+                            )
+                            showToast("半格双联冲洗完成")
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e("RetroCam", "胶片冲洗失败", e)
+                showToast("冲洗失败：${e.localizedMessage ?: "未知错误"}")
+            } finally {
+                _uiState.update { it.copy(isShooting = false) }
+            }
+        }
     }
 }

@@ -84,6 +84,139 @@ object RetroCamPhotoProcessor {
         ProcessedPhotoResult(savedUri = savedUri, thumbBitmap = thumb)
     }
 
+    /** 仅解码、旋转并按画幅裁切，不跑滤镜（用于双曝第 1 帧 / 第 2 帧底图准备） */
+    suspend fun prepareRawFrame(
+        imageProxy: ImageProxy,
+        targetRatio: Float,
+        isFrontCamera: Boolean,
+        settings: RetroCamSettings = RetroCamSettings()
+    ): Bitmap = withContext(Dispatchers.Default) {
+        val rotationDegrees = imageProxy.imageInfo.rotationDegrees
+        val jpegBytes = try {
+            val buffer = imageProxy.planes[0].buffer
+            ByteArray(buffer.remaining()).also { buffer.get(it) }
+        } finally {
+            imageProxy.close()
+        }
+
+        val rawBitmap = decodeSampledBitmap(jpegBytes, MAX_OUTPUT_EDGE)
+            ?: error("无法解码相机 JPEG 数据")
+        val oriented = orientBitmap(rawBitmap, rotationDegrees, isFrontCamera && settings.mirrorFrontCamera)
+        if (oriented !== rawBitmap) rawBitmap.recycle()
+
+        val cropped = cropToRatio(oriented, targetRatio)
+        if (cropped !== oriented) oriented.recycle()
+        cropped
+    }
+
+    /** 双重曝光：将两张未冲洗底图做胶片滤色叠加，再统一走 5-Pass 光学冲洗（颗粒与红晕融为一体） */
+    suspend fun mergeDoubleExposureAndSave(
+        context: Context,
+        firstRaw: Bitmap,
+        secondProxy: ImageProxy,
+        film: FilmSpec,
+        strength: Float,
+        isFrontCamera: Boolean,
+        showDate: Boolean,
+        timestamp: Long,
+        settings: RetroCamSettings = RetroCamSettings()
+    ): ProcessedPhotoResult = withContext(Dispatchers.Default) {
+        val firstRatio = firstRaw.width.toFloat() / firstRaw.height.toFloat()
+        val secondRaw = prepareRawFrame(secondProxy, firstRatio, isFrontCamera, settings)
+
+        val w = firstRaw.width
+        val h = firstRaw.height
+        val blended = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(blended)
+        canvas.drawColor(Color.BLACK)
+
+        // 模拟两次略欠曝叠加（各 0.84 衰减 + Screen 滤色），保留暗部细节且高光不过曝
+        val attenMatrix = ColorMatrix().apply { setScale(0.84f, 0.84f, 0.84f, 1f) }
+        val p1 = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            colorFilter = ColorMatrixColorFilter(attenMatrix)
+        }
+        canvas.drawBitmap(firstRaw, null, Rect(0, 0, w, h), p1)
+
+        val p2 = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            colorFilter = ColorMatrixColorFilter(attenMatrix)
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.SCREEN)
+        }
+        canvas.drawBitmap(secondRaw, null, Rect(0, 0, w, h), p2)
+        secondRaw.recycle()
+
+        val developed = glRenderMutex.withLock {
+            OffscreenFilmRenderer.render(context, blended, film, strength)
+        }
+        blended.recycle()
+
+        val finalBitmap = compositeFrameAndDate(developed, film, showDate, timestamp, settings)
+        if (finalBitmap !== developed) developed.recycle()
+
+        val savedUri = saveToMediaStore(context, finalBitmap, film, timestamp)
+        val thumb = createThumbnail(finalBitmap, 220)
+        finalBitmap.recycle()
+
+        ProcessedPhotoResult(savedUri = savedUri, thumbBitmap = thumb)
+    }
+
+    /** 半格双联第 1 帧：裁成经典 18×24mm (3:4) 竖格并直接完成 5-Pass 冲洗（允许第 2 帧换卷） */
+    suspend fun developHalfFrameSingle(
+        context: Context,
+        imageProxy: ImageProxy,
+        film: FilmSpec,
+        strength: Float,
+        isFrontCamera: Boolean,
+        settings: RetroCamSettings = RetroCamSettings()
+    ): Bitmap = withContext(Dispatchers.Default) {
+        val cropped = prepareRawFrame(imageProxy, 0.75f, isFrontCamera, settings)
+        val developed = glRenderMutex.withLock {
+            OffscreenFilmRenderer.render(context, cropped, film, strength)
+        }
+        cropped.recycle()
+        developed
+    }
+
+    /** 半格双联第 2 帧：冲洗右格并与左格拼合成带黑色胶片分隔线的经典 35mm 横向双联帧 */
+    suspend fun mergeHalfFrameAndSave(
+        context: Context,
+        leftDeveloped: Bitmap,
+        secondProxy: ImageProxy,
+        film: FilmSpec,
+        strength: Float,
+        isFrontCamera: Boolean,
+        showDate: Boolean,
+        timestamp: Long,
+        settings: RetroCamSettings = RetroCamSettings()
+    ): ProcessedPhotoResult = withContext(Dispatchers.Default) {
+        val rightDeveloped = developHalfFrameSingle(context, secondProxy, film, strength, isFrontCamera, settings)
+
+        val frameH = minOf(leftDeveloped.height, rightDeveloped.height).coerceAtMost(1800)
+        val frameW = (frameH * 0.75f).roundToInt().coerceAtLeast(1)
+        val border = (frameH * 0.032f).roundToInt().coerceAtLeast(10)
+        val septumGap = (frameH * 0.022f).roundToInt().coerceAtLeast(8)
+
+        val outW = frameW * 2 + border * 2 + septumGap
+        val outH = frameH + border * 2
+        val diptych = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(diptych)
+        canvas.drawColor(Color.parseColor("#0C0C0E"))
+
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        canvas.drawBitmap(leftDeveloped, null, Rect(border, border, border + frameW, border + frameH), paint)
+        val rightLeft = border + frameW + septumGap
+        canvas.drawBitmap(rightDeveloped, null, Rect(rightLeft, border, rightLeft + frameW, border + frameH), paint)
+        rightDeveloped.recycle()
+
+        val finalBitmap = compositeFrameAndDate(diptych, film, showDate, timestamp, settings)
+        if (finalBitmap !== diptych) diptych.recycle()
+
+        val savedUri = saveToMediaStore(context, finalBitmap, film, timestamp)
+        val thumb = createThumbnail(finalBitmap, 220)
+        finalBitmap.recycle()
+
+        ProcessedPhotoResult(savedUri = savedUri, thumbBitmap = thumb)
+    }
+
     /** 供旧照导入暗房使用：按 EXIF 方向解码轻量底图（用于实时切换胶卷预览） */
     suspend fun decodeOrientedFromUri(
         context: Context,

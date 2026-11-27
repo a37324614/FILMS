@@ -10,6 +10,8 @@ import androidx.compose.runtime.remember
 import com.example.films.camera.RealCameraPreview
 import com.example.films.camera.RetroCameraController
 import com.example.films.ui.RetroCamScreen
+import android.view.KeyEvent
+import com.example.films.camera.HardwareShutterBus
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -35,5 +37,25 @@ class MainActivity : ComponentActivity() {
                 }
             )
         }
+    }
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
+            if (HardwareShutterBus.isCaptureEnabled) {
+                if (event?.repeatCount == 0) {
+                    HardwareShutterBus.trigger()
+                }
+                return true
+            }
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
+            if (HardwareShutterBus.isCaptureEnabled) {
+                return true
+            }
+        }
+        return super.onKeyUp(keyCode, event)
     }
 }

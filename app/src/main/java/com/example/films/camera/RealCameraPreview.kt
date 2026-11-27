@@ -106,16 +106,31 @@ class RetroCameraController {
         return clamped
     }
 
+    internal var baseFilmEv: Float = 0f
+    internal var manualEv: Float = 0f
     internal var lastEvIndex: Int? = null
-    /** 按当前胶卷配方动态调整硬件曝光补偿 (EV) */
+
+    /** 由预览层同步当前胶卷的基础曝光偏移 */
     fun setExposureBias(ev: Float) {
+        baseFilmEv = ev
+        applyCombinedExposure()
+    }
+
+    /** 由取景器手势调整手动曝光补偿 (-2.0 ~ +2.0 EV) */
+    fun setManualEv(ev: Float): Float {
+        manualEv = ev.coerceIn(-2.0f, 2.0f)
+        applyCombinedExposure()
+        return manualEv
+    }
+
+    internal fun applyCombinedExposure() {
         val cam = camera ?: return
         val state = cam.cameraInfo.exposureState
         if (!state.isExposureCompensationSupported) return
         val step = state.exposureCompensationStep.toFloat()
         if (step <= 0f) return
         val range = state.exposureCompensationRange
-        val index = (ev / step).roundToInt().coerceIn(range.lower, range.upper)
+        val index = ((baseFilmEv + manualEv) / step).roundToInt().coerceIn(range.lower, range.upper)
         if (index == lastEvIndex) return
         lastEvIndex = index
         cam.cameraControl.setExposureCompensationIndex(index)
@@ -244,6 +259,7 @@ fun RealCameraPreview(
                 val boundCamera = provider.bindToLifecycle(lifecycleOwner, selector, preview, imageCapture)
                 controller.imageCapture = imageCapture
                 controller.lastEvIndex = null
+                controller.manualEv = 0f
                 controller.camera = boundCamera
                 controller.setExposureBias(latestEvBias)
             } catch (e: Exception) {

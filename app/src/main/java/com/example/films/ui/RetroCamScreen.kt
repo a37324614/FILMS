@@ -58,6 +58,13 @@ import androidx.compose.foundation.gestures.calculateZoom
 import com.example.films.camera.RetroCamSoundEngine
 import kotlin.math.abs
 import androidx.activity.compose.BackHandler
+import com.example.films.camera.HardwareShutterBus
+import com.example.films.model.FocalLengthPreset
+import androidx.compose.foundation.Image
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import com.example.films.model.ShootingMode
 
 /** 全页面共用的暗房/相机机身色板 */
 internal object RetroCamColors {
@@ -102,6 +109,27 @@ fun RetroCamScreen(
             }
             state.showAlbum -> vm.closeViewer()
             state.showStrengthSlider -> vm.dismissStrengthSlider()
+        }
+    }
+    val canHardwareShoot = !hasActiveOverlay && state.settings.volumeKeyShutter
+    SideEffect {
+        HardwareShutterBus.isCaptureEnabled = canHardwareShoot
+    }
+    DisposableEffect(Unit) {
+        onDispose { HardwareShutterBus.isCaptureEnabled = false }
+    }
+    LaunchedEffect(cameraController) {
+        var lastTriggerMs = 0L
+        HardwareShutterBus.triggers.collect {
+            val now = System.currentTimeMillis()
+            val cur = vm.uiState.value
+            if (cur.countdownValue == null && now - lastTriggerMs > 350L) {
+                lastTriggerMs = now
+                if (cur.settings.hapticEnabled) {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                }
+                vm.shoot(context, cameraController)
+            }
         }
     }
 
@@ -152,6 +180,21 @@ fun RetroCamScreen(
                     onFocusTap = { nx, ny -> cameraController?.focusAt(nx, ny) },
                     onPinchZoom = { factor -> vm.onPinchZoom(factor, cameraController) },
                     onResetZoom = { vm.resetZoom(cameraController) },
+                    onSelectFocal = { preset ->
+                        if (state.settings.hapticEnabled) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        }
+                        vm.selectFocalPreset(preset, cameraController)
+                    },
+                    onAdjustEv = { delta -> vm.adjustManualEv(delta, cameraController) },
+                    onResetEv = { vm.resetManualEv(cameraController) },
+                    onCycleShootingMode = {
+                        if (state.settings.hapticEnabled) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        }
+                        vm.cycleShootingMode()
+                    },
+                    onCancelStaged = vm::cancelStagedShot,
                     cameraPreviewSlot = cameraPreviewSlot
                 )
 
@@ -438,11 +481,18 @@ private fun ViewfinderArea(
     onFocusTap: (Float, Float) -> Unit = { _, _ -> },
     onPinchZoom: (Float) -> Unit = {},
     onResetZoom: () -> Unit = {},
+    onSelectFocal: (FocalLengthPreset) -> Unit = {},
+    onAdjustEv: (Float) -> Unit = {},
+    onResetEv: () -> Unit = {},
+    onCycleShootingMode: () -> Unit = {},
+    onCancelStaged: () -> Unit = {},
     cameraPreviewSlot: (@Composable (FilmSpec, Float, Boolean) -> Unit)?
 ) {
     val film = state.currentFilm
-    val isPol = state.settings.shouldUsePolaroidFrame(film)
+    val isHalfFrame = state.shootingMode == ShootingMode.HALF_FRAME
+    val isPol = !isHalfFrame && state.settings.shouldUsePolaroidFrame(film)
     val latestOnPinchZoom by rememberUpdatedState(onPinchZoom)
+    val latestOnAdjustEv by rememberUpdatedState(onAdjustEv)
 
     val flipRotY = remember { Animatable(0f) }
     LaunchedEffect(state.flipTrigger) {
@@ -463,15 +513,25 @@ private fun ViewfinderArea(
 
     var focusPoint by remember { mutableStateOf<Offset?>(null) }
     var focusKey by remember { mutableIntStateOf(0) }
+    var isDraggingEv by remember { mutableStateOf(false) }
     val focusScale = remember { Animatable(1.5f) }
     val focusAlpha = remember { Animatable(0f) }
+
     LaunchedEffect(focusKey) {
         if (focusKey > 0) {
-            focusScale.snapTo(1.5f)
+            focusScale.snapTo(1.45f)
             focusAlpha.snapTo(1f)
-            focusScale.animateTo(1f, tween(220))
-            delay(500)
-            focusAlpha.animateTo(0f, tween(200))
+            focusScale.animateTo(1f, tween(200))
+        }
+    }
+    LaunchedEffect(focusKey, isDraggingEv) {
+        if (focusKey > 0) {
+            if (isDraggingEv) {
+                focusAlpha.snapTo(1f)
+            } else {
+                delay(1100)
+                focusAlpha.animateTo(0f, tween(220))
+            }
         }
     }
 
@@ -490,7 +550,8 @@ private fun ViewfinderArea(
     BoxWithConstraints(modifier = modifier, contentAlignment = Alignment.Center) {
         val aw = maxWidth
         val ah = maxHeight
-        val r = state.ratioMode.ratio
+        // 半格模式自动锁定经典 18×24mm (3:4) 竖格构图；其余模式跟随画幅（含 XPAN 65:24）
+        val r = if (isHalfFrame) 0.75f else state.ratioMode.ratio
         val totalRatio = if (isPol) 1.12f / (1f / r + 0.26f) else r
 
         val containerW = if (aw / ah > totalRatio) ah * totalRatio else aw
@@ -539,18 +600,51 @@ private fun ViewfinderArea(
                         }
                     }
                     .pointerInput(Unit) {
+                        val touchSlop = viewConfiguration.touchSlop
                         awaitEachGesture {
                             awaitFirstDown(requireUnconsumed = false)
-                            do {
-                                val event = awaitPointerEvent()
-                                if (event.changes.count { it.pressed } >= 2) {
-                                    val zoomChange = event.calculateZoom()
-                                    if (abs(zoomChange - 1f) > 0.002f) {
-                                        latestOnPinchZoom(zoomChange)
-                                        event.changes.forEach { it.consume() }
+                            var wasPinching = false
+                            var draggingEv = false
+                            var accumY = 0f
+                            var accumX = 0f
+                            try {
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val pressed = event.changes.filter { it.pressed }
+                                    if (pressed.size >= 2) {
+                                        wasPinching = true
+                                        if (draggingEv) {
+                                            draggingEv = false
+                                            isDraggingEv = false
+                                        }
+                                        val zoomChange = event.calculateZoom()
+                                        if (abs(zoomChange - 1f) > 0.002f) {
+                                            latestOnPinchZoom(zoomChange)
+                                            event.changes.forEach { it.consume() }
+                                        }
+                                    } else if (!wasPinching && pressed.size == 1) {
+                                        val ch = pressed[0]
+                                        val dy = ch.position.y - ch.previousPosition.y
+                                        val dx = ch.position.x - ch.previousPosition.x
+                                        if (!draggingEv) {
+                                            accumY += dy
+                                            accumX += dx
+                                            if (abs(accumY) > touchSlop && abs(accumY) > abs(accumX) * 1.2f) {
+                                                draggingEv = true
+                                                isDraggingEv = true
+                                            }
+                                        }
+                                        if (draggingEv && abs(dy) > 0.2f) {
+                                            latestOnAdjustEv(-dy / 240f)
+                                            ch.consume()
+                                        }
                                     }
+                                } while (event.changes.any { it.pressed })
+                            } finally {
+                                if (draggingEv) {
+                                    isDraggingEv = false
                                 }
-                            } while (event.changes.any { it.pressed })
+                            }
                         }
                     }
             ) {
@@ -567,7 +661,27 @@ private fun ViewfinderArea(
                     }
                 }
 
+                // 双重曝光：第 1 帧实时半透明叠影构图参考
+                val staged = state.stagedFirstBitmap
+                if (state.shootingMode == ShootingMode.DOUBLE_EXP && staged != null) {
+                    Image(
+                        bitmap = staged.asImageBitmap(),
+                        contentDescription = "双重曝光第1帧参考",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .alpha(0.42f)
+                    )
+                }
+
                 GridOnlyOverlay(showGrid = state.showGrid, modifier = Modifier.fillMaxSize())
+
+                // 中置陀螺仪水平仪
+                SpiritLevelOverlay(
+                    enabled = state.settings.showSpiritLevel,
+                    hapticEnabled = state.settings.hapticEnabled,
+                    modifier = Modifier.fillMaxSize()
+                )
 
                 // 右下角日期水印
                 val dateAlpha by animateFloatAsState(if (state.showDate) 0.92f else 0f, tween(300), label = "date")
@@ -616,39 +730,72 @@ private fun ViewfinderArea(
                     )
                 }
 
-                // 右上角剩余张数
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(10.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(Color.Black.copy(alpha = 0.45f))
-                        .padding(horizontal = 7.dp, vertical = 3.dp)
-                ) {
-                    Text(
-                        text = state.remainingExposures.toString().padStart(2, '0'),
-                        color = Color.White,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace
-                    )
-                }
-
-                // 底部居中：变焦倍率胶囊（非 1.0x 时自动浮现，轻点复位 1.0x）
-                if (abs(state.zoomRatio - 1f) > 0.04f) {
+                // 顶部居中：手动曝光偏移胶囊（非 0 或拖动时显示，轻点归零）
+                if (isDraggingEv || abs(state.manualEv) > 0.04f) {
+                    val sign = if (state.manualEv > 0.04f) "+" else ""
                     Box(
                         modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(bottom = 12.dp)
-                            .clip(RoundedCornerShape(12.dp))
+                            .align(Alignment.TopCenter)
+                            .padding(top = 10.dp)
+                            .clip(RoundedCornerShape(10.dp))
                             .background(Color.Black.copy(alpha = 0.58f))
-                            .border(1.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(12.dp))
-                            .clickable(onClick = onResetZoom)
-                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                            .border(1.dp, RetroCamColors.ActiveYellow.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                            .clickable(onClick = onResetEv)
+                            .padding(horizontal = 9.dp, vertical = 3.dp)
                     ) {
                         Text(
-                            text = String.format(Locale.US, "%.1f×", state.zoomRatio),
+                            text = String.format(Locale.US, "EV %s%.1f", sign, state.manualEv),
                             color = RetroCamColors.ActiveYellow,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                }
+
+                // 右上角：拍摄模式快捷钮（单张 1X / 双曝 2X / 半格 1/2）+ 剩余张数
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val specialMode = state.shootingMode != ShootingMode.NORMAL
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(
+                                if (specialMode) RetroCamColors.ActiveYellow.copy(alpha = 0.22f)
+                                else Color.Black.copy(alpha = 0.45f)
+                            )
+                            .border(
+                                1.dp,
+                                if (specialMode) RetroCamColors.ActiveYellow.copy(alpha = 0.65f)
+                                else Color.White.copy(alpha = 0.14f),
+                                RoundedCornerShape(6.dp)
+                            )
+                            .clickable(onClick = onCycleShootingMode)
+                            .padding(horizontal = 7.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = if (specialMode) "${state.shootingMode.badge} ${state.shootingMode.label}" else state.shootingMode.badge,
+                            color = if (specialMode) RetroCamColors.ActiveYellow else Color.White.copy(alpha = 0.85f),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Color.Black.copy(alpha = 0.45f))
+                            .padding(horizontal = 7.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = state.remainingExposures.toString().padStart(2, '0'),
+                            color = Color.White,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = FontFamily.Monospace
@@ -656,10 +803,115 @@ private fun ViewfinderArea(
                     }
                 }
 
-                // 点按对焦框
+                // 左下角：双曝 / 半格第 1 帧已锁定的状态与重拍按钮
+                if (staged != null) {
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(start = 10.dp, bottom = if (!state.isFrontCamera && !state.showStrengthSlider) 46.dp else 12.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color.Black.copy(alpha = 0.68f))
+                            .border(1.dp, RetroCamColors.ActiveYellow.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                            .padding(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        if (isHalfFrame) {
+                            Image(
+                                bitmap = staged.asImageBitmap(),
+                                contentDescription = "半格左格预览",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .size(width = 28.dp, height = 37.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .border(1.dp, Color.White.copy(alpha = 0.4f), RoundedCornerShape(4.dp))
+                            )
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = if (isHalfFrame) "左格 1/2" else "双曝 1/2",
+                                color = RetroCamColors.ActiveYellow,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace
+                            )
+                            Text(
+                                text = "取消重拍",
+                                color = Color.White.copy(alpha = 0.78f),
+                                fontSize = 9.sp,
+                                modifier = Modifier.clickable(onClick = onCancelStaged)
+                            )
+                        }
+                    }
+                }
+
+                // 底部居中：后置经典焦段快捷条（24 / 28 / 35 / 50 / 85mm）+ 自定义捏合倍率胶囊
+                if (!state.isFrontCamera && !state.showStrengthSlider) {
+                    val matchedPreset = FocalLengthPreset.entries.minByOrNull { abs(it.zoomRatio - state.zoomRatio) }
+                    val isNearPreset = matchedPreset != null && abs(matchedPreset.zoomRatio - state.zoomRatio) < 0.08f
+
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 10.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        if (!isNearPreset) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color.Black.copy(alpha = 0.58f))
+                                    .border(1.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(10.dp))
+                                    .clickable(onClick = onResetZoom)
+                                    .padding(horizontal = 9.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = String.format(Locale.US, "%.1f×", state.zoomRatio),
+                                    color = RetroCamColors.ActiveYellow,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color.Black.copy(alpha = 0.50f))
+                                .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(14.dp))
+                                .padding(horizontal = 4.dp, vertical = 3.dp),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FocalLengthPreset.entries.forEach { preset ->
+                                val selected = isNearPreset && matchedPreset == preset
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (selected) Color.White.copy(alpha = 0.16f) else Color.Transparent)
+                                        .clickable { onSelectFocal(preset) }
+                                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                                ) {
+                                    Text(
+                                        text = if (selected) "${preset.mm}mm" else "${preset.mm}",
+                                        color = if (selected) RetroCamColors.ActiveYellow else Color.White.copy(alpha = 0.72f),
+                                        fontSize = 10.sp,
+                                        fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Medium,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 点按对焦框 + 联动 EV 太阳滑轨
                 val fp = focusPoint
                 if (fp != null && focusAlpha.value > 0.01f) {
                     val boxPx = with(LocalDensity.current) { 70.dp.toPx() }
+                    val normalizedEv = (state.manualEv / 2.0f).coerceIn(-1f, 1f)
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
@@ -675,11 +927,48 @@ private fun ViewfinderArea(
                                 .size(70.dp)
                                 .border(1.5.dp, RetroCamColors.ActiveYellow, RoundedCornerShape(4.dp))
                         )
+                        Box(
+                            modifier = Modifier
+                                .padding(start = 8.dp)
+                                .width(18.dp)
+                                .height(72.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(1.5.dp)
+                                    .fillMaxHeight()
+                                    .background(RetroCamColors.ActiveYellow.copy(alpha = 0.45f))
+                            )
+                            Text(
+                                text = "☀",
+                                color = RetroCamColors.ActiveYellow,
+                                fontSize = 14.sp,
+                                modifier = Modifier.offset(y = (-normalizedEv * 26f).dp)
+                            )
+                        }
+                    }
+                } else if (isDraggingEv) {
+                    val normalizedEv = (state.manualEv / 2.0f).coerceIn(-1f, 1f)
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .padding(end = 14.dp)
+                            .width(22.dp)
+                            .height(110.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(1.5.dp)
+                                .fillMaxHeight()
+                                .background(RetroCamColors.ActiveYellow.copy(alpha = 0.55f))
+                        )
                         Text(
                             text = "☀",
                             color = RetroCamColors.ActiveYellow,
-                            fontSize = 14.sp,
-                            modifier = Modifier.padding(start = 6.dp)
+                            fontSize = 15.sp,
+                            modifier = Modifier.offset(y = (-normalizedEv * 42f).dp)
                         )
                     }
                 }

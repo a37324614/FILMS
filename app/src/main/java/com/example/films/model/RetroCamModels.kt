@@ -29,9 +29,12 @@ enum class AspectRatioMode(val label: String, val ratio: Float) {
     R3_4("3:4", 3f / 4f),
     R1_1("1:1", 1f),
     R9_16("9:16", 9f / 16f),
-    R4_3("4:3", 4f / 3f);
+    R4_3("4:3", 4f / 3f),
+
+    XPAN("XPAN", 65f / 24f);
 
     fun next(): AspectRatioMode = entries[(ordinal + 1) % entries.size]
+
 }
 
 data class FilmSpec(
@@ -103,7 +106,10 @@ data class RetroCamUiState(
     val isDevelopingImport: Boolean = false,
     val settings: RetroCamSettings = RetroCamSettings(),
     val showSettings: Boolean = false,
-    val zoomRatio: Float = 1f
+    val zoomRatio: Float = 1f,
+    val manualEv: Float = 0f,
+    val shootingMode: ShootingMode = ShootingMode.NORMAL,
+    val stagedFirstBitmap: Bitmap? = null
 ) {
     val allFilms: List<FilmSpec> get() = RETRO_FILMS + customFilms
     val currentFilm: FilmSpec get() = allFilms[selectedFilmIndex.coerceIn(allFilms.indices)]
@@ -131,7 +137,9 @@ data class RetroCamSettings(
     val dateYearMode: DateYearMode = DateYearMode.REAL,
     val customDateYear: Int = 1998,
     val polaroidFrameMode: PolaroidFrameMode = PolaroidFrameMode.FOLLOW_FILM,
-    val mirrorFrontCamera: Boolean = true
+    val mirrorFrontCamera: Boolean = true,
+    val volumeKeyShutter: Boolean = true,
+    val showSpiritLevel: Boolean = true
 ) {
     fun effectiveYear(timestamp: Long): Int {
         return when (dateYearMode) {
@@ -160,6 +168,21 @@ data class RetroCamSettings(
             PolaroidFrameMode.ALWAYS_OFF -> false
         }
     }
+}
+
+/** 经典 35mm 全画幅等效焦段快捷刻度（以主流手机 24mm 主摄为 1.0x 基准） */
+enum class FocalLengthPreset(val mm: Int, val zoomRatio: Float) {
+    MM_24(24, 1.00f),
+    MM_28(28, 1.17f),
+    MM_35(35, 1.46f),
+    MM_50(50, 2.08f),
+    MM_85(85, 3.54f)
+}
+
+enum class ShootingMode(val label: String, val badge: String) {
+    NORMAL("单张", "1X"),
+    DOUBLE_EXP("双曝", "2X"),
+    HALF_FRAME("半格", "1/2")
 }
 
 val RETRO_FILMS = listOf(

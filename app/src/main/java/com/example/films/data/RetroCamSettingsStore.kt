@@ -24,7 +24,9 @@ object RetroCamSettingsStore {
             dateYearMode = yearMode,
             customDateYear = p.getInt("custom_year", 1998).coerceIn(1970, 2099),
             polaroidFrameMode = polaroidMode,
-            mirrorFrontCamera = p.getBoolean("mirror_front", true)
+            mirrorFrontCamera = p.getBoolean("mirror_front", true),
+            volumeKeyShutter = p.getBoolean("volume_key_shutter", true),
+            showSpiritLevel = p.getBoolean("show_spirit_level", true)
         )
     }
 
@@ -36,6 +38,8 @@ object RetroCamSettingsStore {
             .putInt("custom_year", settings.customDateYear)
             .putString("polaroid_mode", settings.polaroidFrameMode.name)
             .putBoolean("mirror_front", settings.mirrorFrontCamera)
+            .putBoolean("volume_key_shutter", settings.volumeKeyShutter)
+            .putBoolean("show_spirit_level", settings.showSpiritLevel)
             .apply()
     }
 }

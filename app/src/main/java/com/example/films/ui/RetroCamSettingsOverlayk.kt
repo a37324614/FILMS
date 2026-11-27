@@ -256,21 +256,28 @@ internal fun RetroCamSettingsOverlay(
                             onUpdateSettings { it.copy(mirrorFrontCamera = checked) }
                         }
                     )
+
+                    HorizontalHairline()
+                    SettingsSwitchRow(
+                        title = "音量键快门",
+                        desc = "在取景器界面按机身音量 + / - 键直接按下快门",
+                        checked = settings.volumeKeyShutter,
+                        onCheckedChange = { checked ->
+                            onUpdateSettings { it.copy(volumeKeyShutter = checked) }
+                        }
+                    )
                 }
 
-                // 卡片 4：引擎信息
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(RetroCamColors.DeckBg.copy(alpha = 0.65f))
-                        .border(1.dp, RetroCamColors.HairlineBorder, RoundedCornerShape(18.dp))
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Text("RETROCAM 5-PASS OPTICAL ENGINE", color = RetroCamColors.InkSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace, letterSpacing = 1.sp)
-                    Text("GPU 实时 HaldCLUT · 双重高光光晕 · 有机颗粒 · EGL 离屏冲洗", color = RetroCamColors.InkSecondary.copy(alpha = 0.7f), fontSize = 11.sp)
-                }
+                HorizontalHairline()
+
+                SettingsSwitchRow(
+                    title = "取景器水平仪",
+                    desc = "端平至 ±1° 内亮黄并震动提示，俯拍/仰拍时自动隐藏",
+                    checked = settings.showSpiritLevel,
+                    onCheckedChange = { checked ->
+                        onUpdateSettings { it.copy(showSpiritLevel = checked) }
+                    }
+                )
 
                 Spacer(Modifier.height(12.dp))
             }
