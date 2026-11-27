@@ -1,4 +1,4 @@
-package com.example.films
+package com.example.films.ui
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
@@ -21,6 +21,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.films.model.FilmSpec
+import com.example.films.model.FlashMode
 import kotlin.math.cos
 import kotlin.math.sin
 

@@ -1,4 +1,4 @@
-package com.example.films
+package com.example.films.camera
 
 import android.content.Context
 import android.graphics.Bitmap
@@ -11,6 +11,7 @@ import android.opengl.EGLSurface
 import android.opengl.GLES20
 import android.opengl.GLUtils
 import android.opengl.Matrix
+import com.example.films.model.FilmSpec
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.random.Random

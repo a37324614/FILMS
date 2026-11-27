@@ -1,4 +1,4 @@
-package com.example.films
+package com.example.films.ui
 
 import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
@@ -36,19 +36,78 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.films.data.RetroCamPhotoProcessor
+import com.example.films.model.CapturedShot
 import kotlinx.coroutines.launch
+import androidx.activity.compose.BackHandler
 
 @Composable
 internal fun RetroCamAlbumOverlay(
     shots: List<CapturedShot>,
-    initialShotId: Long,
+    initialShotId: Long?,
     onClose: () -> Unit,
+    onImportPhoto: () -> Unit,
     onToggleFavorite: (Long) -> Unit,
     onShare: (CapturedShot) -> Unit,
     onDelete: (Long) -> Unit
 ) {
-    if (shots.isEmpty()) return
+    if (shots.isEmpty()) {
+        // 空相册暗房引导：直接提供导入旧照入口
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xF709090B))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {}
+                )
+                .statusBarsPadding()
+                .navigationBarsPadding()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(58.dp)
+                    .padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(RetroCamColors.SurfaceElevated)
+                        .border(1.dp, RetroCamColors.HairlineBorder, CircleShape)
+                        .clickable(onClick = onClose),
+                    contentAlignment = Alignment.Center
+                ) {
+                    BackChevronIcon(tint = RetroCamColors.InkPrimary)
+                }
+                Text("暗房相册", color = RetroCamColors.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.size(40.dp))
+            }
 
+            Column(
+                modifier = Modifier.align(Alignment.Center),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("还没有冲洗过的胶片照片", color = RetroCamColors.InkSecondary, fontSize = 13.sp)
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(RetroCamColors.SurfaceElevated)
+                        .border(1.dp, RetroCamColors.HairlineBorder, RoundedCornerShape(16.dp))
+                        .clickable(onClick = onImportPhoto)
+                        .padding(horizontal = 20.dp, vertical = 12.dp)
+                ) {
+                    Text("＋ 从手机相册导入旧照冲洗", color = RetroCamColors.InkPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+        return
+    }
     val startIdx = remember(initialShotId) {
         shots.indexOfFirst { it.id == initialShotId }.coerceAtLeast(0)
     }
@@ -59,6 +118,10 @@ internal fun RetroCamAlbumOverlay(
     val safeIndex = pagerState.currentPage.coerceIn(0, shots.lastIndex)
     val currentShot = shots[safeIndex]
     var pendingDeleteId by remember { mutableStateOf<Long?>(null) }
+
+    BackHandler(enabled = pendingDeleteId != null) {
+        pendingDeleteId = null
+    }
 
     // 翻页时同步滚动底部缩略条
     LaunchedEffect(safeIndex) {
@@ -82,9 +145,8 @@ internal fun RetroCamAlbumOverlay(
             // 1. 顶栏：边框返回键 | 胶卷信息胶囊 | 页码胶囊
             AlbumTopBar(
                 shot = currentShot,
-                currentIndex = safeIndex,
-                totalCount = shots.size,
-                onClose = onClose
+                onClose = onClose,
+                onImportPhoto = onImportPhoto
             )
 
             // 2. 中间可左右滑动的高清成片画布
@@ -178,7 +240,7 @@ internal fun RetroCamAlbumOverlay(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "${currentShot.ratioMode.label} · ISO ${currentShot.film.iso} · ${currentShot.formattedTime()}",
+                        text = "${(safeIndex + 1).toString().padStart(2, '0')}/${shots.size.toString().padStart(2, '0')} · ${currentShot.ratioMode.label} · ISO ${currentShot.film.iso} · ${currentShot.formattedTime()}",
                         color = RetroCamColors.InkSecondary,
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace
@@ -338,9 +400,8 @@ internal fun RetroCamAlbumOverlay(
 @Composable
 private fun AlbumTopBar(
     shot: CapturedShot,
-    currentIndex: Int,
-    totalCount: Int,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    onImportPhoto: () -> Unit
 ) {
     Row(
         modifier = Modifier
@@ -350,7 +411,6 @@ private fun AlbumTopBar(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // 圆形边框返回按钮
         Box(
             modifier = Modifier
                 .size(40.dp)
@@ -363,7 +423,6 @@ private fun AlbumTopBar(
             BackChevronIcon(tint = RetroCamColors.InkPrimary)
         }
 
-        // 中央带边框的胶卷型号胶囊
         Row(
             modifier = Modifier
                 .weight(1f, fill = false)
@@ -393,22 +452,22 @@ private fun AlbumTopBar(
             )
         }
 
-        // 右侧胶卷张数计数胶囊
+        // 右上角：导入旧照重新冲洗
         Box(
             modifier = Modifier
                 .height(34.dp)
                 .clip(RoundedCornerShape(17.dp))
                 .background(RetroCamColors.SurfaceElevated)
                 .border(1.dp, RetroCamColors.HairlineBorder, RoundedCornerShape(17.dp))
+                .clickable(onClick = onImportPhoto)
                 .padding(horizontal = 11.dp),
             contentAlignment = Alignment.Center
         ) {
             Text(
-                text = "${(currentIndex + 1).toString().padStart(2, '0')}/${totalCount.toString().padStart(2, '0')}",
+                text = "＋ 导入",
                 color = RetroCamColors.InkPrimary,
                 fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace
+                fontWeight = FontWeight.Bold
             )
         }
     }

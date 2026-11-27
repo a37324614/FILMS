@@ -1,4 +1,4 @@
-package com.example.films
+package com.example.films.ui
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.*
@@ -30,6 +30,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.films.model.FilmCategory
+import com.example.films.model.FilmSpec
+import com.example.films.model.RetroCamUiState
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.roundToInt
@@ -221,6 +224,7 @@ internal fun CameraDeck(
 
         // 横向吸附胶卷条
         FilmStrip(
+            films = state.allFilms,
             selectedCategory = state.selectedCategory,
             selectedFilmIndex = state.selectedFilmIndex,
             filmStrengths = state.filmStrengths,
@@ -301,14 +305,16 @@ private fun MechanicalShutterButton(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FilmStrip(
+
+    films: List<FilmSpec>,
     selectedCategory: FilmCategory,
     selectedFilmIndex: Int,
     filmStrengths: Map<String, Float>,
     onSelectFilm: (Int) -> Unit,
     onOpenLibrary: () -> Unit
 ) {
-    val visibleEntries = remember(selectedCategory) {
-        RETRO_FILMS.mapIndexedNotNull { idx, spec ->
+    val visibleEntries = remember(films, selectedCategory) {
+        films.mapIndexedNotNull { idx, spec ->
             if (selectedCategory == FilmCategory.ALL || spec.category == selectedCategory) idx to spec else null
         }
     }

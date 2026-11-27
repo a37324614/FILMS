@@ -1,4 +1,4 @@
-package com.example.films
+package com.example.films.ui
 
 import android.content.Intent
 import androidx.compose.animation.AnimatedVisibility
@@ -46,6 +46,18 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import com.example.films.camera.RetroCameraController
+import com.example.films.model.FilmSpec
+import com.example.films.model.FlashMode
+import com.example.films.model.RetroCamUiState
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
+import com.example.films.camera.RetroCamSoundEngine
+import kotlin.math.abs
+import androidx.activity.compose.BackHandler
 
 /** 全页面共用的暗房/相机机身色板 */
 internal object RetroCamColors {
@@ -70,6 +82,36 @@ fun RetroCamScreen(
     val haptic = LocalHapticFeedback.current
     val context = LocalContext.current
 
+    // 启动时加载自定义 .cube 胶卷 + 回载历史相册
+    LaunchedEffect(Unit) {
+        vm.initAppData(context)
+    }
+
+    val hasActiveOverlay = state.showSettings ||
+            state.showFilmLibrary ||
+            state.importSourceUri != null ||
+            state.showAlbum ||
+            state.showStrengthSlider
+
+    BackHandler(enabled = hasActiveOverlay) {
+        when {
+            state.showSettings -> vm.closeSettings()
+            state.showFilmLibrary -> vm.closeFilmLibrary()
+            state.importSourceUri != null -> {
+                if (!state.isDevelopingImport) vm.cancelImportPhoto()
+            }
+            state.showAlbum -> vm.closeViewer()
+            state.showStrengthSlider -> vm.dismissStrengthSlider()
+        }
+    }
+
+    // 系统选图器：挑手机旧照进入暗房冲洗
+    val galleryPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) vm.startImportPhoto(uri)
+    }
+
     // 前置补光白屏动画
     val flashAlpha = remember { Animatable(0f) }
     LaunchedEffect(state.flashTrigger) {
@@ -85,11 +127,11 @@ fun RetroCamScreen(
             .background(RetroCamColors.ScreenBg)
             .statusBarsPadding()
     ) {
+        // ==================== 主相机界面 ====================
         Column(modifier = Modifier.fillMaxSize()) {
-            // 1. 顶栏
             TopBar(
                 state = state,
-                onSettings = { vm.showToast("设置页面（待实现）") },
+                onSettings = vm::openSettings,
                 onFlash = vm::cycleFlash,
                 onTimer = vm::cycleTimer,
                 onRatio = vm::cycleRatio,
@@ -97,7 +139,6 @@ fun RetroCamScreen(
                 onGrid = vm::toggleGrid
             )
 
-            // 2. 取景器区域 + 悬浮胶卷影响度滑块
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -109,6 +150,8 @@ fun RetroCamScreen(
                         .fillMaxSize()
                         .padding(start = 18.dp, end = 18.dp, top = 4.dp, bottom = 14.dp),
                     onFocusTap = { nx, ny -> cameraController?.focusAt(nx, ny) },
+                    onPinchZoom = { factor -> vm.onPinchZoom(factor, cameraController) },
+                    onResetZoom = { vm.resetZoom(cameraController) },
                     cameraPreviewSlot = cameraPreviewSlot
                 )
 
@@ -130,21 +173,22 @@ fun RetroCamScreen(
                 }
             }
 
-            // 3. 底部相机机身控制区（拆分在 RetroCamDeck.kt）
             CameraDeck(
                 state = state,
                 onOpenAlbum = vm::openLatestShot,
                 onShoot = {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    if (state.settings.hapticEnabled)
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     vm.shoot(context, cameraController)
                 },
                 onFlip = vm::flipCamera,
                 onSelectCategory = vm::selectCategory,
                 onSelectFilm = { idx ->
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    if (state.settings.hapticEnabled)
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     vm.selectFilm(idx)
                 },
-                onOpenLibrary = { vm.showToast("胶卷库页面（待实现）") }
+                onOpenLibrary = vm::openFilmLibrary
             )
         }
 
@@ -181,40 +225,94 @@ fun RetroCamScreen(
             }
         }
 
-        // 升级后的胶卷暗房相册（拆分在 RetroCamAlbumOverlay.kt）
+        // 浮层 1：相册暗房
         AnimatedVisibility(
-            visible = state.viewerShot != null && state.shots.isNotEmpty(),
+            visible = state.showAlbum,
             enter = fadeIn(tween(220)),
             exit = fadeOut(tween(180)),
             modifier = Modifier.fillMaxSize()
         ) {
-            val active = state.viewerShot
-            if (active != null && state.shots.isNotEmpty()) {
-                RetroCamAlbumOverlay(
-                    shots = state.shots,
-                    initialShotId = active.id,
-                    onClose = vm::closeViewer,
-                    onToggleFavorite = vm::toggleFavorite,
-                    onShare = { shot ->
-                        val uri = shot.savedUri
-                        if (uri != null) {
-                            val intent = Intent(Intent.ACTION_SEND).apply {
-                                type = "image/jpeg"
-                                putExtra(Intent.EXTRA_STREAM, uri)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            context.startActivity(Intent.createChooser(intent, "分享胶片照片"))
-                        } else {
-                            vm.showToast("该照片尚未保存至系统相册")
+            RetroCamAlbumOverlay(
+                shots = state.shots,
+                initialShotId = state.viewerShot?.id,
+                onClose = vm::closeViewer,
+                onImportPhoto = { galleryPicker.launch("image/*") },
+                onToggleFavorite = vm::toggleFavorite,
+                onShare = { shot ->
+                    val uri = shot.savedUri
+                    if (uri != null) {
+                        val intent = Intent(Intent.ACTION_SEND).apply {
+                            type = "image/jpeg"
+                            putExtra(Intent.EXTRA_STREAM, uri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         }
-                    },
-                    onDelete = { shotId -> vm.deleteShot(context, shotId) }
+                        context.startActivity(Intent.createChooser(intent, "分享胶片照片"))
+                    } else {
+                        vm.showToast("该照片尚未保存至系统相册")
+                    }
+                },
+                onDelete = { shotId -> vm.deleteShot(context, shotId) }
+            )
+        }
+
+        // 浮层 2：旧照暗房冲洗
+        AnimatedVisibility(
+            visible = state.importSourceUri != null,
+            enter = fadeIn(tween(200)),
+            exit = fadeOut(tween(180)),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            state.importSourceUri?.let { importUri ->
+                RetroCamImportOverlay(
+                    uri = importUri,
+                    allFilms = state.allFilms,
+                    initialFilmIndex = state.selectedFilmIndex,
+                    initialStrength = state.currentStrength,
+                    initialShowDate = state.showDate,
+                    isSaving = state.isDevelopingImport,
+                    onClose = vm::cancelImportPhoto,
+                    onConfirmSave = { film, strength, ratio, showDate ->
+                        vm.commitImportPhoto(context, importUri, film, strength, ratio, showDate)
+                    }
                 )
             }
         }
+
+        // 浮层 3：胶卷库 & .cube 导入
+        AnimatedVisibility(
+            visible = state.showFilmLibrary,
+            enter = fadeIn(tween(200)),
+            exit = fadeOut(tween(180)),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            RetroCamFilmLibraryOverlay(
+                customFilms = state.customFilms,
+                isImporting = state.isImportingLut,
+                onClose = vm::closeFilmLibrary,
+                onImportCube = { uri, name, brand, cat, c1, c2, c3, halo, bloom, grain, leak, vig, ev ->
+                    vm.importCubeFilm(context, uri, name, brand, cat, c1, c2, c3, halo, bloom, grain, leak, vig, ev)
+                },
+                onSelectCustomFilm = vm::selectFilmById,
+                onDeleteCustomFilm = { lutId -> vm.deleteCustomFilm(context, lutId) }
+            )
+        }
+        //悬浮4 设置页
+        AnimatedVisibility(
+            visible = state.showSettings,
+            enter = fadeIn(tween(200)),
+            exit = fadeOut(tween(180)),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            RetroCamSettingsOverlay(
+                settings = state.settings,
+                onClose = vm::closeSettings,
+                onUpdateSettings = { transform -> vm.updateSettings(context, transform) },
+                onTestShutterSound = { RetroCamSoundEngine.playShutterAndWind() }
+            )
+        }
+
     }
 }
-
 @Composable
 private fun TopBar(
     state: RetroCamUiState,
@@ -338,10 +436,13 @@ private fun ViewfinderArea(
     state: RetroCamUiState,
     modifier: Modifier = Modifier,
     onFocusTap: (Float, Float) -> Unit = { _, _ -> },
+    onPinchZoom: (Float) -> Unit = {},
+    onResetZoom: () -> Unit = {},
     cameraPreviewSlot: (@Composable (FilmSpec, Float, Boolean) -> Unit)?
 ) {
     val film = state.currentFilm
-    val isPol = film.isPolaroidFrame
+    val isPol = state.settings.shouldUsePolaroidFrame(film)
+    val latestOnPinchZoom by rememberUpdatedState(onPinchZoom)
 
     val flipRotY = remember { Animatable(0f) }
     LaunchedEffect(state.flipTrigger) {
@@ -382,8 +483,8 @@ private fun ViewfinderArea(
         }
     }
 
-    val dateStr = remember {
-        SimpleDateFormat("''yy MM dd", Locale.getDefault()).format(Date())
+    val dateStr = remember(state.settings.dateYearMode, state.settings.customDateYear) {
+        state.settings.formatDateStamp(System.currentTimeMillis())
     }
 
     BoxWithConstraints(modifier = modifier, contentAlignment = Alignment.Center) {
@@ -415,6 +516,7 @@ private fun ViewfinderArea(
                 .border(1.dp, Color.White.copy(alpha = 0.06f), RoundedCornerShape(outerRadius))
                 .padding(start = sidePad, end = sidePad, top = sidePad, bottom = bottomPad)
         ) {
+            // ==================== 镜头取景框 Box ====================
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -436,6 +538,21 @@ private fun ViewfinderArea(
                             }
                         }
                     }
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            do {
+                                val event = awaitPointerEvent()
+                                if (event.changes.count { it.pressed } >= 2) {
+                                    val zoomChange = event.calculateZoom()
+                                    if (abs(zoomChange - 1f) > 0.002f) {
+                                        latestOnPinchZoom(zoomChange)
+                                        event.changes.forEach { it.consume() }
+                                    }
+                                }
+                            } while (event.changes.any { it.pressed })
+                        }
+                    }
             ) {
                 if (cameraPreviewSlot != null) {
                     cameraPreviewSlot(film, state.currentStrength, state.isFrontCamera)
@@ -452,6 +569,7 @@ private fun ViewfinderArea(
 
                 GridOnlyOverlay(showGrid = state.showGrid, modifier = Modifier.fillMaxSize())
 
+                // 右下角日期水印
                 val dateAlpha by animateFloatAsState(if (state.showDate) 0.92f else 0f, tween(300), label = "date")
                 if (dateAlpha > 0.01f) {
                     val fontSizeSp = (innerW.value * 0.05f).coerceAtLeast(11f).sp
@@ -514,6 +632,28 @@ private fun ViewfinderArea(
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace
                     )
+                }
+
+                // 底部居中：变焦倍率胶囊（非 1.0x 时自动浮现，轻点复位 1.0x）
+                if (abs(state.zoomRatio - 1f) > 0.04f) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 12.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color.Black.copy(alpha = 0.58f))
+                            .border(1.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(12.dp))
+                            .clickable(onClick = onResetZoom)
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = String.format(Locale.US, "%.1f×", state.zoomRatio),
+                            color = RetroCamColors.ActiveYellow,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
                 }
 
                 // 点按对焦框

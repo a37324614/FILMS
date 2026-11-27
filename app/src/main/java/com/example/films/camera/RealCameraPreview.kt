@@ -1,4 +1,4 @@
-package com.example.films
+package com.example.films.camera
 
 import android.Manifest
 import android.content.Context
@@ -41,6 +41,8 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.films.model.FilmSpec
+import com.example.films.model.FlashMode
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.microedition.khronos.egl.EGLConfig
@@ -93,6 +95,17 @@ class RetroCameraController {
             .build()
         cam.cameraControl.startFocusAndMetering(action)
     }
+
+    fun setZoomRatio(targetRatio: Float): Float {
+        val cam = camera ?: return 1f
+        val zs = cam.cameraInfo.zoomState.value
+        val minZ = zs?.minZoomRatio ?: 1f
+        val maxZ = (zs?.maxZoomRatio ?: 8f).coerceAtMost(10f)
+        val clamped = targetRatio.coerceIn(minZ, maxZ)
+        cam.cameraControl.setZoomRatio(clamped)
+        return clamped
+    }
+
     internal var lastEvIndex: Int? = null
     /** 按当前胶卷配方动态调整硬件曝光补偿 (EV) */
     fun setExposureBias(ev: Float) {
@@ -215,6 +228,10 @@ fun RealCameraPreview(
                     .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                 Camera2Interop.Extender(imageCaptureBuilder)
                     .setCaptureRequestOption(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+                    .setCaptureRequestOption(
+                        CaptureRequest.NOISE_REDUCTION_MODE,
+                        CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
+                    )
                 val imageCapture = imageCaptureBuilder.build()
 
                 val selector = if (isFrontCamera) {

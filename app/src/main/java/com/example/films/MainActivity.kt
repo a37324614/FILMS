@@ -7,6 +7,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import android.graphics.Color
 import androidx.compose.runtime.remember
+import com.example.films.camera.RealCameraPreview
+import com.example.films.camera.RetroCameraController
+import com.example.films.ui.RetroCamScreen
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {

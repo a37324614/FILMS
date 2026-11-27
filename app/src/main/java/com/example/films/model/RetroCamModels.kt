@@ -1,4 +1,4 @@
-package com.example.films
+package com.example.films.model
 
 import android.graphics.Bitmap
 import android.net.Uri
@@ -6,6 +6,7 @@ import androidx.compose.ui.graphics.Color
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.Calendar
 
 enum class FilmCategory(val label: String) {
     ALL("全部"),
@@ -53,7 +54,8 @@ data class FilmSpec(
     val bloom: Float = 0.20f,
     val chromaticAberration: Float = 0.15f,
     val fadeBlack: Float = 0.03f,
-    val evBias: Float = -0.3f
+    val evBias: Float = -0.3f,
+    val customLutPath: String? = null
 ) {
     val activeShutterColor: Color get() = shutterColor ?: c2
 }
@@ -92,10 +94,72 @@ data class RetroCamUiState(
     val toastMessage: String? = null,
     // ===== 新增：每卷胶片的独立影响度 & 滑动条开关 =====
     val filmStrengths: Map<String, Float> = emptyMap(),
-    val showStrengthSlider: Boolean = false
+    val showStrengthSlider: Boolean = false,
+    val customFilms: List<FilmSpec> = emptyList(),
+    val showFilmLibrary: Boolean = false,
+    val isImportingLut: Boolean = false,
+    val showAlbum: Boolean = false,
+    val importSourceUri: Uri? = null,
+    val isDevelopingImport: Boolean = false,
+    val settings: RetroCamSettings = RetroCamSettings(),
+    val showSettings: Boolean = false,
+    val zoomRatio: Float = 1f
 ) {
-    val currentFilm: FilmSpec get() = RETRO_FILMS[selectedFilmIndex]
+    val allFilms: List<FilmSpec> get() = RETRO_FILMS + customFilms
+    val currentFilm: FilmSpec get() = allFilms[selectedFilmIndex.coerceIn(allFilms.indices)]
     val currentStrength: Float get() = filmStrengths[currentFilm.lutId] ?: 1f
+
+}
+
+enum class DateYearMode(val label: String) {
+    REAL("真实"),
+    Y1998("'98"),
+    Y1994("'94"),
+    Y1988("'88"),
+    CUSTOM("自定义")
+}
+
+enum class PolaroidFrameMode(val label: String) {
+    FOLLOW_FILM("跟随胶卷"),
+    ALWAYS_ON("全部开启"),
+    ALWAYS_OFF("全部关闭")
+}
+
+data class RetroCamSettings(
+    val shutterSoundEnabled: Boolean = true,
+    val hapticEnabled: Boolean = true,
+    val dateYearMode: DateYearMode = DateYearMode.REAL,
+    val customDateYear: Int = 1998,
+    val polaroidFrameMode: PolaroidFrameMode = PolaroidFrameMode.FOLLOW_FILM,
+    val mirrorFrontCamera: Boolean = true
+) {
+    fun effectiveYear(timestamp: Long): Int {
+        return when (dateYearMode) {
+            DateYearMode.REAL -> Calendar.getInstance().apply { timeInMillis = timestamp }.get(Calendar.YEAR)
+            DateYearMode.Y1998 -> 1998
+            DateYearMode.Y1994 -> 1994
+            DateYearMode.Y1988 -> 1988
+            DateYearMode.CUSTOM -> customDateYear.coerceIn(1970, 2099)
+        }
+    }
+
+    /** 统一格式化橙色复古液晶日期，例如 '98 11 27 */
+    fun formatDateStamp(timestamp: Long): String {
+        val cal = Calendar.getInstance().apply { timeInMillis = timestamp }
+        val yy = effectiveYear(timestamp) % 100
+        val mm = cal.get(Calendar.MONTH) + 1
+        val dd = cal.get(Calendar.DAY_OF_MONTH)
+        return String.format(Locale.US, "'%02d %02d %02d", yy, mm, dd)
+    }
+
+    /** 判断当前胶卷是否应套用拍立得相纸白边 */
+    fun shouldUsePolaroidFrame(film: FilmSpec): Boolean {
+        return when (polaroidFrameMode) {
+            PolaroidFrameMode.FOLLOW_FILM -> film.isPolaroidFrame
+            PolaroidFrameMode.ALWAYS_ON -> true
+            PolaroidFrameMode.ALWAYS_OFF -> false
+        }
+    }
 }
 
 val RETRO_FILMS = listOf(
