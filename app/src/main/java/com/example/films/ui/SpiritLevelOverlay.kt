@@ -25,7 +25,8 @@ import kotlin.math.sqrt
 internal fun SpiritLevelOverlay(
     enabled: Boolean,
     hapticEnabled: Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    iconRotation: () -> Float = { 0f }
 ) {
     if (!enabled) return
 
@@ -112,32 +113,33 @@ internal fun SpiritLevelOverlay(
         val tickColor = if (isLevel) RetroCamColors.ActiveYellow.copy(alpha = 0.90f) else Color.White.copy(alpha = 0.35f)
         val strokeW = if (isLevel) 2.2f else 1.5f
 
-        // 左右两侧固定基准刻度
-        drawLine(
-            color = tickColor,
-            start = Offset(cx - halfBar - outerGap - tickLen, cy),
-            end = Offset(cx - halfBar - outerGap, cy),
-            strokeWidth = strokeW,
-            cap = StrokeCap.Round
-        )
-        drawLine(
-            color = tickColor,
-            start = Offset(cx + halfBar + outerGap, cy),
-            end = Offset(cx + halfBar + outerGap + tickLen, cy),
-            strokeWidth = strokeW,
-            cap = StrokeCap.Round
-        )
-
-        // 中央随地平线旋转的水平线
-        val displayAngle = if (isLevel) 0f else tiltDeg
-        rotate(degrees = displayAngle, pivot = Offset(cx, cy)) {
+        // 先按握持方向把基准线转到当前横/竖屏幕水平轴，再叠加实时倾斜角
+        rotate(degrees = iconRotation(), pivot = Offset(cx, cy))  {
             drawLine(
-                color = lineColor,
-                start = Offset(cx - halfBar, cy),
-                end = Offset(cx + halfBar, cy),
+                color = tickColor,
+                start = Offset(cx - halfBar - outerGap - tickLen, cy),
+                end = Offset(cx - halfBar - outerGap, cy),
                 strokeWidth = strokeW,
                 cap = StrokeCap.Round
             )
+            drawLine(
+                color = tickColor,
+                start = Offset(cx + halfBar + outerGap, cy),
+                end = Offset(cx + halfBar + outerGap + tickLen, cy),
+                strokeWidth = strokeW,
+                cap = StrokeCap.Round
+            )
+
+            val displayAngle = if (isLevel) 0f else tiltDeg
+            rotate(degrees = displayAngle, pivot = Offset(cx, cy)) {
+                drawLine(
+                    color = lineColor,
+                    start = Offset(cx - halfBar, cy),
+                    end = Offset(cx + halfBar, cy),
+                    strokeWidth = strokeW,
+                    cap = StrokeCap.Round
+                )
+            }
         }
     }
 }

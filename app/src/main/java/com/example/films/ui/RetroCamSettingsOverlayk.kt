@@ -206,7 +206,7 @@ internal fun RetroCamSettingsOverlay(
                 }
 
                 // 卡片 3：机身音效与交互体验
-                SettingsCard(title = "机身交互与仪式感", subtitle = "取景器支持双指捏合变焦，轻点倍率胶囊可复位 1.0×") {
+                SettingsCard(title = "机身交互与仪式感", subtitle = "") {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -214,7 +214,7 @@ internal fun RetroCamSettingsOverlay(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("机械快门与过片音效", color = RetroCamColors.InkPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                            Text("按下快门时播放合成机械叶片与棘轮过片声", color = RetroCamColors.InkSecondary, fontSize = 11.sp)
+                            Text("快门和过片音", color = RetroCamColors.InkSecondary, fontSize = 11.sp)
                         }
                         Box(
                             modifier = Modifier
@@ -266,19 +266,18 @@ internal fun RetroCamSettingsOverlay(
                             onUpdateSettings { it.copy(volumeKeyShutter = checked) }
                         }
                     )
+
+                    HorizontalHairline()
+
+                    SettingsSwitchRow(
+                        title = "取景器水平仪",
+                        desc = "端平至 ±1° 内亮黄并震动提示，俯拍/仰拍时自动隐藏",
+                        checked = settings.showSpiritLevel,
+                        onCheckedChange = { checked ->
+                            onUpdateSettings { it.copy(showSpiritLevel = checked) }
+                        }
+                    )
                 }
-
-                HorizontalHairline()
-
-                SettingsSwitchRow(
-                    title = "取景器水平仪",
-                    desc = "端平至 ±1° 内亮黄并震动提示，俯拍/仰拍时自动隐藏",
-                    checked = settings.showSpiritLevel,
-                    onCheckedChange = { checked ->
-                        onUpdateSettings { it.copy(showSpiritLevel = checked) }
-                    }
-                )
-
                 Spacer(Modifier.height(12.dp))
             }
         }

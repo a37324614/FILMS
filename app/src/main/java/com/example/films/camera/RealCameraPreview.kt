@@ -55,6 +55,13 @@ class RetroCameraController {
     internal var imageCapture: ImageCapture? = null
     internal var camera: Camera? = null
 
+    internal var currentTargetRotation: Int = Surface.ROTATION_0
+
+    fun setTargetRotation(surfaceRotation: Int) {
+        currentTargetRotation = surfaceRotation
+        imageCapture?.targetRotation = surfaceRotation
+    }
+
     fun capturePhoto(
         context: Context,
         flashMode: FlashMode,
@@ -71,6 +78,7 @@ class RetroCameraController {
             FlashMode.ON -> ImageCapture.FLASH_MODE_ON
             FlashMode.AUTO -> ImageCapture.FLASH_MODE_AUTO
         }
+        capture.targetRotation = currentTargetRotation
         capture.takePicture(
             ContextCompat.getMainExecutor(context),
             object : ImageCapture.OnImageCapturedCallback() {
@@ -258,6 +266,7 @@ fun RealCameraPreview(
                 provider.unbindAll()
                 val boundCamera = provider.bindToLifecycle(lifecycleOwner, selector, preview, imageCapture)
                 controller.imageCapture = imageCapture
+                imageCapture.targetRotation = controller.currentTargetRotation
                 controller.lastEvIndex = null
                 controller.manualEv = 0f
                 controller.camera = boundCamera

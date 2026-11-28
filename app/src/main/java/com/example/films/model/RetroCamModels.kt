@@ -7,6 +7,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.Calendar
+import android.view.Surface
 
 enum class FilmCategory(val label: String) {
     ALL("全部"),
@@ -34,6 +35,15 @@ enum class AspectRatioMode(val label: String, val ratio: Float) {
     XPAN("XPAN", 65f / 24f);
 
     fun next(): AspectRatioMode = entries[(ordinal + 1) % entries.size]
+    fun outputRatio(isLandscape: Boolean): Float = when {
+        this == XPAN -> ratio
+        isLandscape -> 1f / ratio
+        else -> ratio
+    }
+    fun viewfinderRatio(isLandscape: Boolean): Float = when {
+        this == XPAN && isLandscape -> 1f / ratio
+        else -> ratio
+    }
 
 }
 
@@ -83,7 +93,7 @@ data class RetroCamUiState(
     val flashMode: FlashMode = FlashMode.OFF,
     val timerSeconds: Int = 0,
     val ratioMode: AspectRatioMode = AspectRatioMode.R3_4,
-    val showDate: Boolean = true,
+    val showDate: Boolean = false,
     val showGrid: Boolean = false,
     val isFrontCamera: Boolean = false,
     val remainingExposures: Int = 36,
@@ -109,8 +119,14 @@ data class RetroCamUiState(
     val zoomRatio: Float = 1f,
     val manualEv: Float = 0f,
     val shootingMode: ShootingMode = ShootingMode.NORMAL,
-    val stagedFirstBitmap: Bitmap? = null
+    val stagedFirstBitmap: Bitmap? = null,
+    val deviceSurfaceRotation: Int = Surface.ROTATION_0,
+    val uiRotationDeg: Float = 0f,
+    val stagedSurfaceRotation: Int = Surface.ROTATION_0
 ) {
+    val isLandscape: Boolean
+        get() = deviceSurfaceRotation == Surface.ROTATION_90 ||
+                deviceSurfaceRotation == Surface.ROTATION_270
     val allFilms: List<FilmSpec> get() = RETRO_FILMS + customFilms
     val currentFilm: FilmSpec get() = allFilms[selectedFilmIndex.coerceIn(allFilms.indices)]
     val currentStrength: Float get() = filmStrengths[currentFilm.lutId] ?: 1f

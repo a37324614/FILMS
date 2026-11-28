@@ -1,6 +1,12 @@
 package com.example.films.ui
 
 import android.content.Intent
+import android.graphics.Matrix
+import android.view.Surface
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.*
@@ -8,10 +14,15 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -23,14 +34,18 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -41,30 +56,19 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
-import kotlinx.coroutines.delay
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import kotlin.math.roundToInt
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
+import com.example.films.camera.DeviceOrientationObserver
+import com.example.films.camera.HardwareShutterBus
+import com.example.films.camera.RetroCamSoundEngine
 import com.example.films.camera.RetroCameraController
 import com.example.films.model.FilmSpec
 import com.example.films.model.FlashMode
-import com.example.films.model.RetroCamUiState
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.calculateZoom
-import com.example.films.camera.RetroCamSoundEngine
-import kotlin.math.abs
-import androidx.activity.compose.BackHandler
-import com.example.films.camera.HardwareShutterBus
 import com.example.films.model.FocalLengthPreset
-import androidx.compose.foundation.Image
-import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
+import com.example.films.model.RetroCamUiState
 import com.example.films.model.ShootingMode
+import kotlinx.coroutines.delay
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /** 全页面共用的暗房/相机机身色板 */
 internal object RetroCamColors {
@@ -94,11 +98,23 @@ fun RetroCamScreen(
         vm.initAppData(context)
     }
 
+    DisposableEffect(context, cameraController) {
+        val observer = DeviceOrientationObserver(context) { ori ->
+            vm.updateDeviceOrientation(ori.surfaceRotation, ori.uiRotationDeg, cameraController)
+        }
+        if (observer.canDetectOrientation()) observer.enable()
+        onDispose { observer.disable() }
+    }
+
+    // 仅持有 State 引用，延迟到 graphicsLayer / Canvas 绘制阶段读取，杜绝动画帧重组卡顿
+    val smoothIconRotState = rememberSmoothRotationState(state.uiRotationDeg)
+    val iconRotProvider = remember(smoothIconRotState) { { smoothIconRotState.value } }
+
     val hasActiveOverlay = state.showSettings ||
-            state.showFilmLibrary ||
-            state.importSourceUri != null ||
-            state.showAlbum ||
-            state.showStrengthSlider
+        state.showFilmLibrary ||
+        state.importSourceUri != null ||
+        state.showAlbum ||
+        state.showStrengthSlider
 
     BackHandler(enabled = hasActiveOverlay) {
         when {
@@ -111,6 +127,7 @@ fun RetroCamScreen(
             state.showStrengthSlider -> vm.dismissStrengthSlider()
         }
     }
+
     val canHardwareShoot = !hasActiveOverlay && state.settings.volumeKeyShutter
     SideEffect {
         HardwareShutterBus.isCaptureEnabled = canHardwareShoot
@@ -159,6 +176,7 @@ fun RetroCamScreen(
         Column(modifier = Modifier.fillMaxSize()) {
             TopBar(
                 state = state,
+                iconRotation = iconRotProvider,
                 onSettings = vm::openSettings,
                 onFlash = vm::cycleFlash,
                 onTimer = vm::cycleTimer,
@@ -174,6 +192,7 @@ fun RetroCamScreen(
             ) {
                 ViewfinderArea(
                     state = state,
+                    iconRotation = iconRotProvider,
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(start = 18.dp, end = 18.dp, top = 4.dp, bottom = 14.dp),
@@ -218,6 +237,7 @@ fun RetroCamScreen(
 
             CameraDeck(
                 state = state,
+                iconRotation = iconRotProvider,
                 onOpenAlbum = vm::openLatestShot,
                 onShoot = {
                     if (state.settings.hapticEnabled)
@@ -339,7 +359,8 @@ fun RetroCamScreen(
                 onDeleteCustomFilm = { lutId -> vm.deleteCustomFilm(context, lutId) }
             )
         }
-        //悬浮4 设置页
+
+        // 浮层 4：设置页
         AnimatedVisibility(
             visible = state.showSettings,
             enter = fadeIn(tween(200)),
@@ -353,12 +374,13 @@ fun RetroCamScreen(
                 onTestShutterSound = { RetroCamSoundEngine.playShutterAndWind() }
             )
         }
-
     }
 }
+
 @Composable
 private fun TopBar(
     state: RetroCamUiState,
+    iconRotation: () -> Float = { 0f },
     onSettings: () -> Unit,
     onFlash: () -> Unit,
     onTimer: () -> Unit,
@@ -374,11 +396,11 @@ private fun TopBar(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        IconTouchButton(onClick = onSettings) {
+        IconTouchButton(iconRotation = iconRotation, onClick = onSettings) {
             SettingsStrokeIcon(tint = Color(0xFFEEEEEE))
         }
 
-        IconTouchButton(onClick = onFlash) {
+        IconTouchButton(iconRotation = iconRotation, onClick = onFlash) {
             val tint = if (state.flashMode != FlashMode.OFF) RetroCamColors.ActiveYellow else Color(0xFFEEEEEE)
             Box(Modifier.size(42.dp), contentAlignment = Alignment.Center) {
                 FlashStrokeIcon(mode = state.flashMode, tint = tint)
@@ -396,7 +418,7 @@ private fun TopBar(
             }
         }
 
-        IconTouchButton(onClick = onTimer) {
+        IconTouchButton(iconRotation = iconRotation, onClick = onTimer) {
             val tint = if (state.timerSeconds > 0) RetroCamColors.ActiveYellow else Color(0xFFEEEEEE)
             Box(Modifier.size(42.dp), contentAlignment = Alignment.Center) {
                 TimerStrokeIcon(tint = tint)
@@ -417,6 +439,7 @@ private fun TopBar(
         Box(
             modifier = Modifier
                 .height(28.dp)
+                .graphicsLayer { rotationZ = iconRotation() }
                 .clip(RoundedCornerShape(8.dp))
                 .border(1.5.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
                 .clickable(onClick = onRatio)
@@ -435,6 +458,7 @@ private fun TopBar(
         Box(
             modifier = Modifier
                 .height(24.dp)
+                .graphicsLayer { rotationZ = iconRotation() }
                 .clip(RoundedCornerShape(12.dp))
                 .background(if (state.showDate) RetroCamColors.DateOrange else Color.Transparent)
                 .border(
@@ -455,17 +479,22 @@ private fun TopBar(
             )
         }
 
-        IconTouchButton(onClick = onGrid) {
+        IconTouchButton(iconRotation = iconRotation, onClick = onGrid) {
             GridStrokeIcon(tint = if (state.showGrid) RetroCamColors.ActiveYellow else Color(0xFFEEEEEE))
         }
     }
 }
 
 @Composable
-private fun IconTouchButton(onClick: () -> Unit, content: @Composable () -> Unit) {
+private fun IconTouchButton(
+    iconRotation: () -> Float = { 0f },
+    onClick: () -> Unit,
+    content: @Composable () -> Unit
+) {
     Box(
         modifier = Modifier
             .size(42.dp)
+            .graphicsLayer { rotationZ = iconRotation() }
             .clip(CircleShape)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center
@@ -478,6 +507,7 @@ private fun IconTouchButton(onClick: () -> Unit, content: @Composable () -> Unit
 private fun ViewfinderArea(
     state: RetroCamUiState,
     modifier: Modifier = Modifier,
+    iconRotation: () -> Float = { 0f },
     onFocusTap: (Float, Float) -> Unit = { _, _ -> },
     onPinchZoom: (Float) -> Unit = {},
     onResetZoom: () -> Unit = {},
@@ -493,6 +523,7 @@ private fun ViewfinderArea(
     val isPol = !isHalfFrame && state.settings.shouldUsePolaroidFrame(film)
     val latestOnPinchZoom by rememberUpdatedState(onPinchZoom)
     val latestOnAdjustEv by rememberUpdatedState(onAdjustEv)
+    val latestSurfaceRotation by rememberUpdatedState(state.deviceSurfaceRotation)
 
     val flipRotY = remember { Animatable(0f) }
     LaunchedEffect(state.flipTrigger) {
@@ -547,20 +578,65 @@ private fun ViewfinderArea(
         state.settings.formatDateStamp(System.currentTimeMillis())
     }
 
+    // 双曝第 1 帧若是在横握状态下拍的，把叠影转回竖屏预览坐标系，确保与实时画面 1:1 重合
+    val staged = state.stagedFirstBitmap
+    val alignedGhostBitmap = remember(staged, state.stagedSurfaceRotation) {
+        if (staged == null) {
+            null
+        } else {
+            val deg = when (state.stagedSurfaceRotation) {
+                Surface.ROTATION_90 -> 90f
+                Surface.ROTATION_270 -> -90f
+                Surface.ROTATION_180 -> 180f
+                else -> 0f
+            }
+            if (deg == 0f) {
+                staged
+            } else {
+                val m = Matrix().apply { postRotate(deg) }
+                android.graphics.Bitmap.createBitmap(staged, 0, 0, staged.width, staged.height, m, true)
+            }
+        }
+    }
+    DisposableEffect(alignedGhostBitmap, staged) {
+        onDispose {
+            if (alignedGhostBitmap != null && alignedGhostBitmap !== staged) {
+                alignedGhostBitmap.recycle()
+            }
+        }
+    }
+
     BoxWithConstraints(modifier = modifier, contentAlignment = Alignment.Center) {
         val aw = maxWidth
         val ah = maxHeight
-        // 半格模式自动锁定经典 18×24mm (3:4) 竖格构图；其余模式跟随画幅（含 XPAN 65:24）
-        val r = if (isHalfFrame) 0.75f else state.ratioMode.ratio
-        val totalRatio = if (isPol) 1.12f / (1f / r + 0.26f) else r
+        val r = if (isHalfFrame) 0.75f else state.ratioMode.viewfinderRatio(state.isLandscape)
+        val totalRatio = when {
+            !isPol -> r
+            state.isLandscape -> 1.26f / (1f / r + 0.12f)
+            else -> 1.12f / (1f / r + 0.26f)
+        }
 
         val containerW = if (aw / ah > totalRatio) ah * totalRatio else aw
         val containerH = if (aw / ah > totalRatio) ah else aw / totalRatio
-        val innerW = if (isPol) containerW / 1.12f else containerW
-        val sidePad = if (isPol) innerW * 0.06f else 0.dp
-        val bottomPad = if (isPol) innerW * 0.20f else 0.dp
+        val innerW = when {
+            !isPol -> containerW
+            state.isLandscape -> containerW / 1.26f
+            else -> containerW / 1.12f
+        }
+        val innerH = innerW / r
+        val baseEdge = minOf(innerW, innerH)
+        val sidePad = if (isPol) baseEdge * 0.06f else 0.dp
+        val chinPad = if (isPol) baseEdge * 0.20f else 0.dp
         val outerRadius = if (isPol) 6.dp else 14.dp
         val lensRadius = if (isPol) 2.dp else 14.dp
+
+        val (padStart, padEnd, padTop, padBottom) = when {
+            !isPol -> listOf(0.dp, 0.dp, 0.dp, 0.dp)
+            state.deviceSurfaceRotation == Surface.ROTATION_90 -> listOf(chinPad, sidePad, sidePad, sidePad)
+            state.deviceSurfaceRotation == Surface.ROTATION_270 -> listOf(sidePad, chinPad, sidePad, sidePad)
+            state.deviceSurfaceRotation == Surface.ROTATION_180 -> listOf(sidePad, sidePad, chinPad, sidePad)
+            else -> listOf(sidePad, sidePad, sidePad, chinPad)
+        }
 
         val frameBg by animateColorAsState(
             targetValue = if (isPol) Color(0xFFF5F2EA) else Color.Transparent,
@@ -575,7 +651,7 @@ private fun ViewfinderArea(
                 .clip(RoundedCornerShape(outerRadius))
                 .background(frameBg)
                 .border(1.dp, Color.White.copy(alpha = 0.06f), RoundedCornerShape(outerRadius))
-                .padding(start = sidePad, end = sidePad, top = sidePad, bottom = bottomPad)
+                .padding(start = padStart, end = padEnd, top = padTop, bottom = padBottom)
         ) {
             // ==================== 镜头取景框 Box ====================
             Box(
@@ -605,8 +681,8 @@ private fun ViewfinderArea(
                             awaitFirstDown(requireUnconsumed = false)
                             var wasPinching = false
                             var draggingEv = false
-                            var accumY = 0f
-                            var accumX = 0f
+                            var accumPrimary = 0f
+                            var accumCross = 0f
                             try {
                                 do {
                                     val event = awaitPointerEvent()
@@ -626,16 +702,23 @@ private fun ViewfinderArea(
                                         val ch = pressed[0]
                                         val dy = ch.position.y - ch.previousPosition.y
                                         val dx = ch.position.x - ch.previousPosition.x
+                                        // 始终沿“物理世界向上”方向拉亮 EV（横竖握持都顺手）
+                                        val (upDelta, crossDelta) = when (latestSurfaceRotation) {
+                                            Surface.ROTATION_90 -> dx to dy
+                                            Surface.ROTATION_270 -> -dx to dy
+                                            Surface.ROTATION_180 -> dy to dx
+                                            else -> -dy to dx
+                                        }
                                         if (!draggingEv) {
-                                            accumY += dy
-                                            accumX += dx
-                                            if (abs(accumY) > touchSlop && abs(accumY) > abs(accumX) * 1.2f) {
+                                            accumPrimary += upDelta
+                                            accumCross += crossDelta
+                                            if (abs(accumPrimary) > touchSlop && abs(accumPrimary) > abs(accumCross) * 1.2f) {
                                                 draggingEv = true
                                                 isDraggingEv = true
                                             }
                                         }
-                                        if (draggingEv && abs(dy) > 0.2f) {
-                                            latestOnAdjustEv(-dy / 240f)
+                                        if (draggingEv && abs(upDelta) > 0.2f) {
+                                            latestOnAdjustEv(upDelta / 240f)
                                             ch.consume()
                                         }
                                     }
@@ -661,11 +744,10 @@ private fun ViewfinderArea(
                     }
                 }
 
-                // 双重曝光：第 1 帧实时半透明叠影构图参考
-                val staged = state.stagedFirstBitmap
-                if (state.shootingMode == ShootingMode.DOUBLE_EXP && staged != null) {
+                // 双重曝光第 1 帧实时叠影（横竖自动对齐）
+                if (state.shootingMode == ShootingMode.DOUBLE_EXP && alignedGhostBitmap != null) {
                     Image(
-                        bitmap = staged.asImageBitmap(),
+                        bitmap = alignedGhostBitmap.asImageBitmap(),
                         contentDescription = "双重曝光第1帧参考",
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
@@ -676,67 +758,84 @@ private fun ViewfinderArea(
 
                 GridOnlyOverlay(showGrid = state.showGrid, modifier = Modifier.fillMaxSize())
 
-                // 中置陀螺仪水平仪
                 SpiritLevelOverlay(
                     enabled = state.settings.showSpiritLevel,
                     hapticEnabled = state.settings.hapticEnabled,
+                    iconRotation = iconRotation,
                     modifier = Modifier.fillMaxSize()
                 )
 
-                // 右下角日期水印
-                val dateAlpha by animateFloatAsState(if (state.showDate) 0.92f else 0f, tween(300), label = "date")
+                // 日期水印预览：横握时用自定义 layout 交换宽高占位并柔切角落，绝不跑出取景框
+                val dateAlpha by animateFloatAsState(if (state.showDate) 0.92f else 0f, tween(250), label = "date")
                 if (dateAlpha > 0.01f) {
-                    val fontSizeSp = (innerW.value * 0.05f).coerceAtLeast(11f).sp
-                    Text(
-                        text = dateStr,
-                        style = TextStyle(
-                            color = RetroCamColors.DateOrange.copy(alpha = dateAlpha),
-                            fontSize = fontSizeSp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace,
-                            letterSpacing = 1.sp,
-                            shadow = Shadow(color = RetroCamColors.DateOrange, blurRadius = 12f)
-                        ),
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(end = innerW * 0.07f, bottom = innerW * 0.05f)
-                    )
+                    val fontSizeSp = (baseEdge.value * 0.05f).coerceAtLeast(11f).sp
+                    AnimatedContent(
+                        targetState = state.deviceSurfaceRotation,
+                        transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(120)) },
+                        modifier = Modifier.fillMaxSize(),
+                        label = "dateCorner"
+                    ) { surfRot ->
+                        val isLand = surfRot == Surface.ROTATION_90 || surfRot == Surface.ROTATION_270
+                        val dateRot = when (surfRot) {
+                            Surface.ROTATION_90 -> 90f
+                            Surface.ROTATION_270 -> -90f
+                            Surface.ROTATION_180 -> 180f
+                            else -> 0f
+                        }
+                        val dateAlign = when (surfRot) {
+                            Surface.ROTATION_90 -> Alignment.BottomStart
+                            Surface.ROTATION_270 -> Alignment.TopEnd
+                            Surface.ROTATION_180 -> Alignment.TopStart
+                            else -> Alignment.BottomEnd
+                        }
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            Text(
+                                text = dateStr,
+                                maxLines = 1,
+                                softWrap = false,
+                                style = TextStyle(
+                                    color = RetroCamColors.DateOrange.copy(alpha = dateAlpha),
+                                    fontSize = fontSizeSp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = FontFamily.Monospace,
+                                    letterSpacing = 1.sp,
+                                    shadow = Shadow(color = RetroCamColors.DateOrange, blurRadius = 12f)
+                                ),
+                                modifier = Modifier
+                                    .align(dateAlign)
+                                    .padding(baseEdge * 0.055f)
+                                    .layout { measurable, constraints ->
+                                        val childConstraints = constraints.copy(
+                                            minWidth = 0,
+                                            minHeight = 0,
+                                            maxWidth = if (isLand) constraints.maxHeight else constraints.maxWidth,
+                                            maxHeight = if (isLand) constraints.maxWidth else constraints.maxHeight
+                                        )
+                                        val placeable = measurable.measure(childConstraints)
+                                        val outW = if (isLand) placeable.height else placeable.width
+                                        val outH = if (isLand) placeable.width else placeable.height
+                                        layout(outW, outH) {
+                                            placeable.placeWithLayer(
+                                                x = (outW - placeable.width) / 2,
+                                                y = (outH - placeable.height) / 2
+                                            ) {
+                                                rotationZ = dateRot
+                                            }
+                                        }
+                                    }
+                            )
+                        }
+                    }
                 }
 
-                // 左上角胶卷名标签
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(10.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(Color.Black.copy(alpha = 0.45f))
-                        .padding(horizontal = 7.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(film.c2)
-                            .border(0.8.dp, Color.White.copy(alpha = 0.5f), CircleShape)
-                    )
-                    Text(
-                        text = film.name,
-                        color = Color.White,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.2.sp
-                    )
-                }
-
-                // 顶部居中：手动曝光偏移胶囊（非 0 或拖动时显示，轻点归零）
+                // 顶部居中：手动曝光偏移胶囊
                 if (isDraggingEv || abs(state.manualEv) > 0.04f) {
                     val sign = if (state.manualEv > 0.04f) "+" else ""
                     Box(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
-                            .padding(top = 10.dp)
+                            .padding(top = if (state.isLandscape) 20.dp else 10.dp)
+                            .graphicsLayer { rotationZ = iconRotation() }
                             .clip(RoundedCornerShape(10.dp))
                             .background(Color.Black.copy(alpha = 0.58f))
                             .border(1.dp, RetroCamColors.ActiveYellow.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
@@ -753,62 +852,46 @@ private fun ViewfinderArea(
                     }
                 }
 
-                // 右上角：拍摄模式快捷钮（单张 1X / 双曝 2X / 半格 1/2）+ 剩余张数
-                Row(
+                // 右上角：拍摄模式快捷钮（1X / 2X / 1/2）
+                val specialMode = state.shootingMode != ShootingMode.NORMAL
+                Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .padding(10.dp)
+                        .size(28.dp)
+                        .graphicsLayer { rotationZ = iconRotation() }
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(
+                            if (specialMode) RetroCamColors.ActiveYellow.copy(alpha = 0.22f)
+                            else Color.Black.copy(alpha = 0.45f)
+                        )
+                        .border(
+                            1.dp,
+                            if (specialMode) RetroCamColors.ActiveYellow.copy(alpha = 0.65f)
+                            else Color.White.copy(alpha = 0.14f),
+                            RoundedCornerShape(7.dp)
+                        )
+                        .clickable(onClick = onCycleShootingMode),
+                    contentAlignment = Alignment.Center
                 ) {
-                    val specialMode = state.shootingMode != ShootingMode.NORMAL
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(
-                                if (specialMode) RetroCamColors.ActiveYellow.copy(alpha = 0.22f)
-                                else Color.Black.copy(alpha = 0.45f)
-                            )
-                            .border(
-                                1.dp,
-                                if (specialMode) RetroCamColors.ActiveYellow.copy(alpha = 0.65f)
-                                else Color.White.copy(alpha = 0.14f),
-                                RoundedCornerShape(6.dp)
-                            )
-                            .clickable(onClick = onCycleShootingMode)
-                            .padding(horizontal = 7.dp, vertical = 3.dp)
-                    ) {
-                        Text(
-                            text = if (specialMode) "${state.shootingMode.badge} ${state.shootingMode.label}" else state.shootingMode.badge,
-                            color = if (specialMode) RetroCamColors.ActiveYellow else Color.White.copy(alpha = 0.85f),
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace
-                        )
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(Color.Black.copy(alpha = 0.45f))
-                            .padding(horizontal = 7.dp, vertical = 3.dp)
-                    ) {
-                        Text(
-                            text = state.remainingExposures.toString().padStart(2, '0'),
-                            color = Color.White,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace
-                        )
-                    }
+                    Text(
+                        text = state.shootingMode.badge,
+                        color = if (specialMode) RetroCamColors.ActiveYellow else Color.White.copy(alpha = 0.85f),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    )
                 }
 
-                // 左下角：双曝 / 半格第 1 帧已锁定的状态与重拍按钮
+                // 左下角：双曝 / 半格第 1 帧已锁定提示
                 if (staged != null) {
                     Row(
                         modifier = Modifier
                             .align(Alignment.BottomStart)
-                            .padding(start = 10.dp, bottom = if (!state.isFrontCamera && !state.showStrengthSlider) 46.dp else 12.dp)
+                            .padding(
+                                start = 10.dp,
+                                bottom = if (!state.isFrontCamera && !state.showStrengthSlider) 50.dp else 12.dp
+                            )
                             .clip(RoundedCornerShape(10.dp))
                             .background(Color.Black.copy(alpha = 0.68f))
                             .border(1.dp, RetroCamColors.ActiveYellow.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
@@ -819,17 +902,18 @@ private fun ViewfinderArea(
                         if (isHalfFrame) {
                             Image(
                                 bitmap = staged.asImageBitmap(),
-                                contentDescription = "半格左格预览",
+                                contentDescription = "半格第1帧预览",
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
                                     .size(width = 28.dp, height = 37.dp)
                                     .clip(RoundedCornerShape(4.dp))
                                     .border(1.dp, Color.White.copy(alpha = 0.4f), RoundedCornerShape(4.dp))
+                                    .graphicsLayer { rotationZ = iconRotation() }
                             )
                         }
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
-                                text = if (isHalfFrame) "左格 1/2" else "双曝 1/2",
+                                text = if (isHalfFrame) "半格 1/2" else "双曝 1/2",
                                 color = RetroCamColors.ActiveYellow,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
@@ -845,7 +929,7 @@ private fun ViewfinderArea(
                     }
                 }
 
-                // 底部居中：后置经典焦段快捷条（24 / 28 / 35 / 50 / 85mm）+ 自定义捏合倍率胶囊
+                // 底部居中：经典焦段快捷条（每个圆钮原地旋转，横握时数字保持正向）
                 if (!state.isFrontCamera && !state.showStrengthSlider) {
                     val matchedPreset = FocalLengthPreset.entries.minByOrNull { abs(it.zoomRatio - state.zoomRatio) }
                     val isNearPreset = matchedPreset != null && abs(matchedPreset.zoomRatio - state.zoomRatio) < 0.08f
@@ -860,6 +944,7 @@ private fun ViewfinderArea(
                         if (!isNearPreset) {
                             Box(
                                 modifier = Modifier
+                                    .graphicsLayer { rotationZ = iconRotation() }
                                     .clip(RoundedCornerShape(10.dp))
                                     .background(Color.Black.copy(alpha = 0.58f))
                                     .border(1.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(10.dp))
@@ -878,24 +963,26 @@ private fun ViewfinderArea(
 
                         Row(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
+                                .clip(RoundedCornerShape(18.dp))
                                 .background(Color.Black.copy(alpha = 0.50f))
-                                .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(14.dp))
+                                .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(18.dp))
                                 .padding(horizontal = 4.dp, vertical = 3.dp),
-                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             FocalLengthPreset.entries.forEach { preset ->
                                 val selected = isNearPreset && matchedPreset == preset
                                 Box(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(if (selected) Color.White.copy(alpha = 0.16f) else Color.Transparent)
-                                        .clickable { onSelectFocal(preset) }
-                                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                                        .size(28.dp)
+                                        .graphicsLayer { rotationZ = iconRotation() }
+                                        .clip(CircleShape)
+                                        .background(if (selected) Color.White.copy(alpha = 0.18f) else Color.Transparent)
+                                        .clickable { onSelectFocal(preset) },
+                                    contentAlignment = Alignment.Center
                                 ) {
                                     Text(
-                                        text = if (selected) "${preset.mm}mm" else "${preset.mm}",
+                                        text = "${preset.mm}",
                                         color = if (selected) RetroCamColors.ActiveYellow else Color.White.copy(alpha = 0.72f),
                                         fontSize = 10.sp,
                                         fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Medium,
@@ -920,6 +1007,7 @@ private fun ViewfinderArea(
                                 scaleX = focusScale.value
                                 scaleY = focusScale.value
                                 alpha = focusAlpha.value
+                                rotationZ = iconRotation()
                             }
                     ) {
                         Box(
@@ -955,7 +1043,8 @@ private fun ViewfinderArea(
                             .align(Alignment.CenterEnd)
                             .padding(end = 14.dp)
                             .width(22.dp)
-                            .height(110.dp),
+                            .height(110.dp)
+                            .graphicsLayer { rotationZ = iconRotation() },
                         contentAlignment = Alignment.Center
                     ) {
                         Box(
@@ -988,6 +1077,7 @@ private fun ViewfinderArea(
                             .graphicsLayer {
                                 scaleX = countScale.value
                                 scaleY = countScale.value
+                                rotationZ = iconRotation()
                             }
                     )
                 }
@@ -1084,4 +1174,25 @@ private fun FilmStrengthOverlayBar(
             Text("✓", color = RetroCamColors.InkPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
         }
     }
+}
+
+@Composable
+private fun rememberSmoothRotationState(targetDeg: Float): State<Float> {
+    val lastTarget = remember { mutableFloatStateOf(targetDeg) }
+    val continuous = remember { mutableFloatStateOf(targetDeg) }
+    if (lastTarget.floatValue != targetDeg) {
+        var diff = (targetDeg - continuous.floatValue) % 360f
+        if (diff > 180f) diff -= 360f
+        if (diff < -180f) diff += 360f
+        continuous.floatValue += diff
+        lastTarget.floatValue = targetDeg
+    }
+    return animateFloatAsState(
+        targetValue = continuous.floatValue,
+        animationSpec = spring(
+            dampingRatio = 0.82f,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "uiIconRot"
+    )
 }

@@ -517,6 +517,20 @@ class RetroCamViewModel : ViewModel() {
         showToast("已取消第 1 帧，可重新构图")
     }
 
+    fun updateDeviceOrientation(
+        surfaceRotation: Int,
+        uiRotationDeg: Float,
+        cameraController: RetroCameraController?
+    ) {
+        cameraController?.setTargetRotation(surfaceRotation)
+        _uiState.update {
+            it.copy(
+                deviceSurfaceRotation = surfaceRotation,
+                uiRotationDeg = uiRotationDeg
+            )
+        }
+    }
+
     private fun handleCapturedProxy(appCtx: Context, imageProxy: ImageProxy) {
         viewModelScope.launch {
             val snap = _uiState.value
@@ -533,7 +547,8 @@ class RetroCamViewModel : ViewModel() {
                             isFrontCamera = snap.isFrontCamera,
                             showDate = snap.showDate,
                             timestamp = ts,
-                            settings = snap.settings
+                            settings = snap.settings,
+                            targetRatio = snap.ratioMode.outputRatio(snap.isLandscape)
                         )
                         recordNewShot(
                             CapturedShot(
@@ -555,11 +570,11 @@ class RetroCamViewModel : ViewModel() {
                         if (first == null) {
                             val raw1 = RetroCamPhotoProcessor.prepareRawFrame(
                                 imageProxy = imageProxy,
-                                targetRatio = snap.ratioMode.ratio,
+                                targetRatio = snap.ratioMode.outputRatio(snap.isLandscape),
                                 isFrontCamera = snap.isFrontCamera,
                                 settings = snap.settings
                             )
-                            _uiState.update { it.copy(stagedFirstBitmap = raw1) }
+                            _uiState.update { it.copy(stagedFirstBitmap = raw1,stagedSurfaceRotation = snap.deviceSurfaceRotation) }
                             showToast("第 1 帧已曝光，请构图拍第 2 帧")
                         } else {
                             val res = RetroCamPhotoProcessor.mergeDoubleExposureAndSave(
@@ -600,9 +615,10 @@ class RetroCamViewModel : ViewModel() {
                                 film = snap.currentFilm,
                                 strength = snap.currentStrength,
                                 isFrontCamera = snap.isFrontCamera,
-                                settings = snap.settings
+                                settings = snap.settings,
+                                targetRatio = if (snap.isLandscape) 4f / 3f else 3f / 4f
                             )
-                            _uiState.update { it.copy(stagedFirstBitmap = left) }
+                            _uiState.update { it.copy(stagedFirstBitmap = left,stagedSurfaceRotation = snap.deviceSurfaceRotation) }
                             showToast("左格已拍好（1/2），拍右格拼合双联")
                         } else {
                             val res = RetroCamPhotoProcessor.mergeHalfFrameAndSave(

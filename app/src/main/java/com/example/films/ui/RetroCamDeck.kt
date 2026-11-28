@@ -41,6 +41,7 @@ import kotlin.math.sin
 @Composable
 internal fun CameraDeck(
     state: RetroCamUiState,
+    iconRotation: () -> Float = { 0f },
     onOpenAlbum: () -> Unit,
     onShoot: () -> Unit,
     onFlip: () -> Unit,
@@ -53,7 +54,7 @@ internal fun CameraDeck(
     val c2Anim by animateColorAsState(film.c2, tween(400), label = "c2")
     val btnAnim by animateColorAsState(film.activeShutterColor, tween(400), label = "btn")
 
-    val flipIconRot by animateFloatAsState(
+    val flipIconRotState = animateFloatAsState(
         targetValue = state.flipTrigger * 180f,
         animationSpec = tween(500, easing = FastOutSlowInEasing),
         label = "flipIcon"
@@ -102,7 +103,7 @@ internal fun CameraDeck(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(98.dp)
+                .height(96.dp)
                 .padding(horizontal = 34.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
@@ -114,6 +115,7 @@ internal fun CameraDeck(
                     .graphicsLayer {
                         scaleX = thumbScale.value
                         scaleY = thumbScale.value
+                        rotationZ = iconRotation()
                     }
                     .shadow(4.dp, RoundedCornerShape(12.dp))
                     .clip(RoundedCornerShape(12.dp))
@@ -130,24 +132,6 @@ internal fun CameraDeck(
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
                     )
-                }
-                if (state.shots.isNotEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .defaultMinSize(minWidth = 18.dp, minHeight = 18.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(Color(0xFFFF3B30))
-                            .padding(horizontal = 5.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = state.shots.size.toString(),
-                            color = Color.White,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.ExtraBold
-                        )
-                    }
                 }
             }
 
@@ -171,51 +155,33 @@ internal fun CameraDeck(
                     tint = RetroCamColors.InkPrimary,
                     modifier = Modifier
                         .size(26.dp)
-                        .graphicsLayer { rotationZ = flipIconRot }
+                        .graphicsLayer { rotationZ = flipIconRotState.value + iconRotation() }
                 )
             }
         }
 
-        // 单行极简胶卷标题
+        // 分类标签栏（固定 44dp 高度避免横竖切换挤压重建 OpenGL，胶囊丝滑原地旋转）
         Row(
-            modifier = Modifier.height(24.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Text(
-                text = film.brand,
-                color = RetroCamColors.InkSecondary,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Medium,
-                letterSpacing = 1.sp
-            )
-            Text(
-                text = film.name,
-                color = RetroCamColors.InkPrimary,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 2.sp
-            )
-        }
-
-        // 分类标签栏
-        Row(
-            modifier = Modifier.padding(top = 6.dp, bottom = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+            modifier = Modifier
+                .height(44.dp)
+                .padding(horizontal = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
             FilmCategory.entries.forEach { cat ->
                 val selected = state.selectedCategory == cat
                 Box(
                     modifier = Modifier
+                        .graphicsLayer { rotationZ = iconRotation() }
                         .clip(RoundedCornerShape(12.dp))
                         .background(if (selected) RetroCamColors.InkPrimary else Color.Transparent)
                         .clickable { onSelectCategory(cat) }
-                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                        .padding(horizontal = 7.dp, vertical = 3.dp)
                 ) {
                     Text(
                         text = cat.label,
                         color = if (selected) Color(0xFF111111) else RetroCamColors.InkSecondary,
-                        fontSize = 11.sp,
+                        fontSize = 10.sp,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
                     )
                 }
@@ -228,6 +194,7 @@ internal fun CameraDeck(
             selectedCategory = state.selectedCategory,
             selectedFilmIndex = state.selectedFilmIndex,
             filmStrengths = state.filmStrengths,
+            iconRotation = iconRotation,
             onSelectFilm = onSelectFilm,
             onOpenLibrary = onOpenLibrary
         )
@@ -305,11 +272,11 @@ private fun MechanicalShutterButton(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FilmStrip(
-
     films: List<FilmSpec>,
     selectedCategory: FilmCategory,
     selectedFilmIndex: Int,
     filmStrengths: Map<String, Float>,
+    iconRotation: () -> Float = { 0f },
     onSelectFilm: (Int) -> Unit,
     onOpenLibrary: () -> Unit
 ) {
@@ -361,13 +328,16 @@ private fun FilmStrip(
                             ),
                         contentAlignment = Alignment.Center
                     ) {
-                        FilmCanisterIcon(film = spec)
-                        if (isSelected) {
-                            val pct = ((filmStrengths[spec.lutId] ?: 1f) * 100f).roundToInt()
+                        Box(modifier = Modifier.graphicsLayer { rotationZ = iconRotation() }) {
+                            FilmCanisterIcon(film = spec)
+                        }
+                        val pct = ((filmStrengths[spec.lutId] ?: 1f) * 100f).roundToInt()
+                        if (isSelected && pct < 100) {
                             Box(
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
                                     .padding(3.dp)
+                                    .graphicsLayer { rotationZ = iconRotation() }
                                     .clip(RoundedCornerShape(5.dp))
                                     .background(Color.Black.copy(alpha = 0.72f))
                                     .padding(horizontal = 3.dp, vertical = 1.dp)
@@ -418,7 +388,13 @@ private fun FilmStrip(
                             },
                         contentAlignment = Alignment.Center
                     ) {
-                        Text("＋", color = RetroCamColors.InkPrimary, fontSize = 22.sp, fontWeight = FontWeight.Light)
+                        Text(
+                            text = "＋",
+                            color = RetroCamColors.InkPrimary,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Light,
+                            modifier = Modifier.graphicsLayer { rotationZ = iconRotation() }
+                        )
                     }
                     Text("胶卷库", color = RetroCamColors.InkPrimary, fontSize = 9.sp, fontWeight = FontWeight.Bold)
                 }

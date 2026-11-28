@@ -50,7 +50,8 @@ object RetroCamPhotoProcessor {
         isFrontCamera: Boolean,
         showDate: Boolean,
         timestamp: Long,
-        settings: RetroCamSettings = RetroCamSettings()
+        settings: RetroCamSettings = RetroCamSettings(),
+        targetRatio: Float = ratioMode.ratio
     ): ProcessedPhotoResult = withContext(Dispatchers.Default) {
         val rotationDegrees = imageProxy.imageInfo.rotationDegrees
         val jpegBytes = try {
@@ -66,7 +67,7 @@ object RetroCamPhotoProcessor {
         val oriented = orientBitmap(rawBitmap, rotationDegrees, isFrontCamera && settings.mirrorFrontCamera)
         if (oriented !== rawBitmap) rawBitmap.recycle()
 
-        val cropped = cropToRatio(oriented, ratioMode.ratio)
+        val cropped = cropToRatio(oriented, targetRatio)
         if (cropped !== oriented) oriented.recycle()
 
         val developed = glRenderMutex.withLock {
@@ -166,9 +167,10 @@ object RetroCamPhotoProcessor {
         film: FilmSpec,
         strength: Float,
         isFrontCamera: Boolean,
+        targetRatio: Float = 0.75f,
         settings: RetroCamSettings = RetroCamSettings()
     ): Bitmap = withContext(Dispatchers.Default) {
-        val cropped = prepareRawFrame(imageProxy, 0.75f, isFrontCamera, settings)
+        val cropped = prepareRawFrame(imageProxy, targetRatio, isFrontCamera, settings)
         val developed = glRenderMutex.withLock {
             OffscreenFilmRenderer.render(context, cropped, film, strength)
         }
@@ -176,7 +178,6 @@ object RetroCamPhotoProcessor {
         developed
     }
 
-    /** 半格双联第 2 帧：冲洗右格并与左格拼合成带黑色胶片分隔线的经典 35mm 横向双联帧 */
     suspend fun mergeHalfFrameAndSave(
         context: Context,
         leftDeveloped: Bitmap,
@@ -188,23 +189,40 @@ object RetroCamPhotoProcessor {
         timestamp: Long,
         settings: RetroCamSettings = RetroCamSettings()
     ): ProcessedPhotoResult = withContext(Dispatchers.Default) {
-        val rightDeveloped = developHalfFrameSingle(context, secondProxy, film, strength, isFrontCamera, settings)
-
-        val frameH = minOf(leftDeveloped.height, rightDeveloped.height).coerceAtMost(1800)
-        val frameW = (frameH * 0.75f).roundToInt().coerceAtLeast(1)
-        val border = (frameH * 0.032f).roundToInt().coerceAtLeast(10)
-        val septumGap = (frameH * 0.022f).roundToInt().coerceAtLeast(8)
-
-        val outW = frameW * 2 + border * 2 + septumGap
-        val outH = frameH + border * 2
-        val diptych = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(diptych)
-        canvas.drawColor(Color.parseColor("#0C0C0E"))
+        val isHorizontalSingle = leftDeveloped.width > leftDeveloped.height
+        val singleRatio = if (isHorizontalSingle) 4f / 3f else 3f / 4f
+        val rightDeveloped = developHalfFrameSingle(
+            context, secondProxy, film, strength, isFrontCamera, singleRatio, settings
+        )
 
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        canvas.drawBitmap(leftDeveloped, null, Rect(border, border, border + frameW, border + frameH), paint)
-        val rightLeft = border + frameW + septumGap
-        canvas.drawBitmap(rightDeveloped, null, Rect(rightLeft, border, rightLeft + frameW, border + frameH), paint)
+        val diptych = if (!isHorizontalSingle) {
+            // 竖握：经典左右 3:4 半格双联
+            val frameH = minOf(leftDeveloped.height, rightDeveloped.height).coerceAtMost(1800)
+            val frameW = (frameH * 0.75f).roundToInt().coerceAtLeast(1)
+            val border = (frameH * 0.032f).roundToInt().coerceAtLeast(10)
+            val gap = (frameH * 0.022f).roundToInt().coerceAtLeast(8)
+            Bitmap.createBitmap(frameW * 2 + border * 2 + gap, frameH + border * 2, Bitmap.Config.ARGB_8888).also { bmp ->
+                val c = Canvas(bmp)
+                c.drawColor(Color.parseColor("#0C0C0E"))
+                c.drawBitmap(leftDeveloped, null, Rect(border, border, border + frameW, border + frameH), paint)
+                val rx = border + frameW + gap
+                c.drawBitmap(rightDeveloped, null, Rect(rx, border, rx + frameW, border + frameH), paint)
+            }
+        } else {
+            // 横握：经典上下 4:3 电影双联胶片条
+            val frameW = minOf(leftDeveloped.width, rightDeveloped.width).coerceAtMost(1800)
+            val frameH = (frameW * 0.75f).roundToInt().coerceAtLeast(1)
+            val border = (frameW * 0.032f).roundToInt().coerceAtLeast(10)
+            val gap = (frameW * 0.022f).roundToInt().coerceAtLeast(8)
+            Bitmap.createBitmap(frameW + border * 2, frameH * 2 + border * 2 + gap, Bitmap.Config.ARGB_8888).also { bmp ->
+                val c = Canvas(bmp)
+                c.drawColor(Color.parseColor("#0C0C0E"))
+                c.drawBitmap(leftDeveloped, null, Rect(border, border, border + frameW, border + frameH), paint)
+                val by = border + frameH + gap
+                c.drawBitmap(rightDeveloped, null, Rect(border, by, border + frameW, by + frameH), paint)
+            }
+        }
         rightDeveloped.recycle()
 
         val finalBitmap = compositeFrameAndDate(diptych, film, showDate, timestamp, settings)
@@ -484,8 +502,9 @@ object RetroCamPhotoProcessor {
 
         val w = photo.width
         val h = photo.height
-        val pad = if (pol) (w * 0.06f).roundToInt() else 0
-        val padBottom = if (pol) (w * 0.20f).roundToInt() else 0
+        val baseEdge = minOf(w, h)
+        val pad = if (pol) (baseEdge * 0.06f).roundToInt() else 0
+        val padBottom = if (pol) (baseEdge * 0.20f).roundToInt() else 0
 
         val outW = w + pad * 2
         val outH = h + pad + padBottom
@@ -500,7 +519,7 @@ object RetroCamPhotoProcessor {
 
         if (showDate) {
             val dateText = settings.formatDateStamp(timestamp)
-            val fontSize = w * 0.05f
+            val fontSize = baseEdge * 0.05f
             val datePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.parseColor("#FF8A2A")
                 textSize = fontSize
@@ -515,7 +534,7 @@ object RetroCamPhotoProcessor {
         if (pol) {
             val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.parseColor("#8A8478")
-                textSize = w * 0.035f
+                textSize = baseEdge * 0.035f
                 typeface = Typeface.MONOSPACE
                 textAlign = Paint.Align.RIGHT
             }
