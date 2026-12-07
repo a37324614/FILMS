@@ -93,9 +93,22 @@ fun RetroCamScreen(
     val haptic = LocalHapticFeedback.current
     val context = LocalContext.current
 
-    // 启动时加载自定义 .cube 胶卷 + 回载历史相册
+    // 启动时加载自定义 .cube 胶卷 + 上次配方记忆 + 回载历史相册
     LaunchedEffect(Unit) {
         vm.initAppData(context)
+    }
+
+    // 同步硬件变焦范围（自动识别超广角 0.5x / 0.6x）
+    DisposableEffect(cameraController) {
+        if (cameraController != null) {
+            vm.updateZoomRange(cameraController.minZoomRatio, cameraController.maxZoomRatio)
+            cameraController.onZoomRangeChanged = { minZ, maxZ ->
+                vm.updateZoomRange(minZ, maxZ)
+            }
+        }
+        onDispose {
+            cameraController?.onZoomRangeChanged = null
+        }
     }
 
     DisposableEffect(context, cameraController) {
@@ -106,17 +119,19 @@ fun RetroCamScreen(
         onDispose { observer.disable() }
     }
 
-    // 仅持有 State 引用，延迟到 graphicsLayer / Canvas 绘制阶段读取，杜绝动画帧重组卡顿
     val smoothIconRotState = rememberSmoothRotationState(state.uiRotationDeg)
     val iconRotProvider = remember(smoothIconRotState) { { smoothIconRotState.value } }
 
-    val hasActiveOverlay = state.showSettings ||
+    val hasFullscreenOverlay = state.showSettings ||
         state.showFilmLibrary ||
         state.importSourceUri != null ||
-        state.showAlbum ||
-        state.showStrengthSlider
+        state.showAlbum
 
-    BackHandler(enabled = hasActiveOverlay) {
+    val hasBackDismissible = hasFullscreenOverlay ||
+        state.showStrengthSlider ||
+        state.showFilmDrawer
+
+    BackHandler(enabled = hasBackDismissible) {
         when {
             state.showSettings -> vm.closeSettings()
             state.showFilmLibrary -> vm.closeFilmLibrary()
@@ -125,10 +140,11 @@ fun RetroCamScreen(
             }
             state.showAlbum -> vm.closeViewer()
             state.showStrengthSlider -> vm.dismissStrengthSlider()
+            state.showFilmDrawer -> vm.closeFilmDrawer()
         }
     }
 
-    val canHardwareShoot = !hasActiveOverlay && state.settings.volumeKeyShutter
+    val canHardwareShoot = !hasFullscreenOverlay && state.settings.volumeKeyShutter
     SideEffect {
         HardwareShutterBus.isCaptureEnabled = canHardwareShoot
     }
@@ -140,7 +156,7 @@ fun RetroCamScreen(
         HardwareShutterBus.triggers.collect {
             val now = System.currentTimeMillis()
             val cur = vm.uiState.value
-            if (cur.countdownValue == null && now - lastTriggerMs > 350L) {
+            if (cur.countdownValue == null && now - lastTriggerMs > 240L) {
                 lastTriggerMs = now
                 if (cur.settings.hapticEnabled) {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -150,14 +166,12 @@ fun RetroCamScreen(
         }
     }
 
-    // 系统选图器：挑手机旧照进入暗房冲洗
     val galleryPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.GetContent()
     ) { uri ->
         if (uri != null) vm.startImportPhoto(uri)
     }
 
-    // 前置补光白屏动画
     val flashAlpha = remember { Animatable(0f) }
     LaunchedEffect(state.flashTrigger) {
         if (state.flashTrigger > 0) {
@@ -196,14 +210,21 @@ fun RetroCamScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(start = 18.dp, end = 18.dp, top = 4.dp, bottom = 14.dp),
-                    onFocusTap = { nx, ny -> cameraController?.focusAt(nx, ny) },
+                    onFocusTap = { nx, ny -> vm.onFocusTap(nx, ny, cameraController) },
+                    onFocusLongPress = { nx, ny ->
+                        if (state.settings.hapticEnabled) {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        }
+                        vm.onLockAeAf(nx, ny, cameraController)
+                    },
+                    onUnlockAeAf = { vm.unlockAeAf(cameraController) },
                     onPinchZoom = { factor -> vm.onPinchZoom(factor, cameraController) },
                     onResetZoom = { vm.resetZoom(cameraController) },
-                    onSelectFocal = { preset ->
+                    onSelectFocalZoom = { zoomRatio ->
                         if (state.settings.hapticEnabled) {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         }
-                        vm.selectFocalPreset(preset, cameraController)
+                        vm.selectFocalZoom(zoomRatio, cameraController)
                     },
                     onAdjustEv = { delta -> vm.adjustManualEv(delta, cameraController) },
                     onResetEv = { vm.resetManualEv(cameraController) },
@@ -217,41 +238,87 @@ fun RetroCamScreen(
                     cameraPreviewSlot = cameraPreviewSlot
                 )
 
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = state.showStrengthSlider,
-                    enter = fadeIn(tween(180)) + slideInVertically(tween(200)) { it / 2 },
-                    exit = fadeOut(tween(150)) + slideOutVertically(tween(180)) { it / 2 },
+                // 抽屉或影响度条展开时，轻点上方取景器任意空白处即可优雅收起
+                if (state.showFilmDrawer || state.showStrengthSlider) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = vm::closeFilmDrawer
+                            )
+                    )
+                }
+
+                // 底部浮层区：影响度调节条 + 类 Dazz 折叠胶卷抽屉（覆盖于取景器下方，绝不挤压重建 OpenGL）
+                Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .padding(horizontal = 24.dp, vertical = 14.dp)
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    FilmStrengthOverlayBar(
-                        film = state.currentFilm,
-                        strength = state.currentStrength,
-                        onStrengthChange = vm::setCurrentFilmStrength,
-                        onReset = { vm.setCurrentFilmStrength(1f) },
-                        onClose = vm::dismissStrengthSlider
-                    )
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = state.showStrengthSlider,
+                        enter = fadeIn(tween(180)) + slideInVertically(tween(200)) { it / 2 },
+                        exit = fadeOut(tween(150)) + slideOutVertically(tween(180)) { it / 2 },
+                        modifier = Modifier.padding(horizontal = 12.dp)
+                    ) {
+                        FilmStrengthOverlayBar(
+                            film = state.currentFilm,
+                            strength = state.currentStrength,
+                            onStrengthChange = vm::setCurrentFilmStrength,
+                            onReset = { vm.setCurrentFilmStrength(1f) },
+                            onClose = vm::dismissStrengthSlider
+                        )
+                    }
+
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = state.showFilmDrawer,
+                        enter = fadeIn(tween(180)) + slideInVertically(tween(240, easing = FastOutSlowInEasing)) { it / 2 },
+                        exit = fadeOut(tween(150)) + slideOutVertically(tween(190, easing = FastOutSlowInEasing)) { it / 2 }
+                    ) {
+                        FilmDrawerPanel(
+                            state = state,
+                            iconRotation = iconRotProvider,
+                            onSelectCategory = vm::selectCategory,
+                            onSelectFilm = { idx ->
+                                if (state.settings.hapticEnabled)
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                vm.selectFilm(idx)
+                            },
+                            onScrollSelectFilm = { idx ->
+                                if (state.settings.hapticEnabled)
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                vm.selectFilmFromScroll(idx)
+                            },
+                            onOpenLibrary = vm::openFilmLibrary,
+                            onClose = vm::closeFilmDrawer
+                        )
+                    }
                 }
             }
 
             CameraDeck(
                 state = state,
                 iconRotation = iconRotProvider,
+                isFilmDrawerOpen = state.showFilmDrawer,
+                onToggleFilmDrawer = {
+                    if (state.settings.hapticEnabled)
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    vm.toggleFilmDrawer()
+                },
+                onOpenFilmDrawer = vm::openFilmDrawer,
+                onCloseFilmDrawer = vm::closeFilmDrawer,
                 onOpenAlbum = vm::openLatestShot,
                 onShoot = {
                     if (state.settings.hapticEnabled)
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     vm.shoot(context, cameraController)
                 },
-                onFlip = vm::flipCamera,
-                onSelectCategory = vm::selectCategory,
-                onSelectFilm = { idx ->
-                    if (state.settings.hapticEnabled)
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    vm.selectFilm(idx)
-                },
-                onOpenLibrary = vm::openFilmLibrary
+                onFlip = vm::flipCamera
             )
         }
 
@@ -509,9 +576,11 @@ private fun ViewfinderArea(
     modifier: Modifier = Modifier,
     iconRotation: () -> Float = { 0f },
     onFocusTap: (Float, Float) -> Unit = { _, _ -> },
+    onFocusLongPress: (Float, Float) -> Unit = { _, _ -> },
+    onUnlockAeAf: () -> Unit = {},
     onPinchZoom: (Float) -> Unit = {},
     onResetZoom: () -> Unit = {},
-    onSelectFocal: (FocalLengthPreset) -> Unit = {},
+    onSelectFocalZoom: (Float) -> Unit = {},
     onAdjustEv: (Float) -> Unit = {},
     onResetEv: () -> Unit = {},
     onCycleShootingMode: () -> Unit = {},
@@ -524,6 +593,8 @@ private fun ViewfinderArea(
     val latestOnPinchZoom by rememberUpdatedState(onPinchZoom)
     val latestOnAdjustEv by rememberUpdatedState(onAdjustEv)
     val latestSurfaceRotation by rememberUpdatedState(state.deviceSurfaceRotation)
+    val latestOnFocusTap by rememberUpdatedState(onFocusTap)
+    val latestOnFocusLongPress by rememberUpdatedState(onFocusLongPress)
 
     val flipRotY = remember { Animatable(0f) }
     LaunchedEffect(state.flipTrigger) {
@@ -555,9 +626,9 @@ private fun ViewfinderArea(
             focusScale.animateTo(1f, tween(200))
         }
     }
-    LaunchedEffect(focusKey, isDraggingEv) {
+    LaunchedEffect(focusKey, isDraggingEv, state.isAeAfLocked) {
         if (focusKey > 0) {
-            if (isDraggingEv) {
+            if (isDraggingEv || state.isAeAfLocked) {
                 focusAlpha.snapTo(1f)
             } else {
                 delay(1100)
@@ -578,7 +649,21 @@ private fun ViewfinderArea(
         state.settings.formatDateStamp(System.currentTimeMillis())
     }
 
-    // 双曝第 1 帧若是在横握状态下拍的，把叠影转回竖屏预览坐标系，确保与实时画面 1:1 重合
+    // 根据硬件真实变焦范围自动装配焦段条（若支持超广角 < 0.92x 则在左侧自动补上超广角圆钮）
+    val focalOptions = remember(state.minZoomRatio, state.maxZoomRatio) {
+        buildList {
+            if (state.minZoomRatio < 0.92f) {
+                val uwMm = (24f * state.minZoomRatio).roundToInt().coerceIn(12, 20)
+                add(uwMm to state.minZoomRatio)
+            }
+            FocalLengthPreset.entries.forEach { preset ->
+                if (preset.zoomRatio <= state.maxZoomRatio + 0.05f) {
+                    add(preset.mm to preset.zoomRatio)
+                }
+            }
+        }
+    }
+
     val staged = state.stagedFirstBitmap
     val alignedGhostBitmap = remember(staged, state.stagedSurfaceRotation) {
         if (staged == null) {
@@ -664,16 +749,28 @@ private fun ViewfinderArea(
                     .clip(RoundedCornerShape(lensRadius))
                     .background(Color.Black)
                     .pointerInput(Unit) {
-                        detectTapGestures { offset ->
-                            focusPoint = offset
-                            focusKey++
-                            if (size.width > 0 && size.height > 0) {
-                                onFocusTap(
-                                    offset.x / size.width.toFloat(),
-                                    offset.y / size.height.toFloat()
-                                )
+                        detectTapGestures(
+                            onTap = { offset ->
+                                focusPoint = offset
+                                focusKey++
+                                if (size.width > 0 && size.height > 0) {
+                                    latestOnFocusTap(
+                                        offset.x / size.width.toFloat(),
+                                        offset.y / size.height.toFloat()
+                                    )
+                                }
+                            },
+                            onLongPress = { offset ->
+                                focusPoint = offset
+                                focusKey++
+                                if (size.width > 0 && size.height > 0) {
+                                    latestOnFocusLongPress(
+                                        offset.x / size.width.toFloat(),
+                                        offset.y / size.height.toFloat()
+                                    )
+                                }
                             }
-                        }
+                        )
                     }
                     .pointerInput(Unit) {
                         val touchSlop = viewConfiguration.touchSlop
@@ -702,7 +799,6 @@ private fun ViewfinderArea(
                                         val ch = pressed[0]
                                         val dy = ch.position.y - ch.previousPosition.y
                                         val dx = ch.position.x - ch.previousPosition.x
-                                        // 始终沿“物理世界向上”方向拉亮 EV（横竖握持都顺手）
                                         val (upDelta, crossDelta) = when (latestSurfaceRotation) {
                                             Surface.ROTATION_90 -> dx to dy
                                             Surface.ROTATION_270 -> -dx to dy
@@ -744,7 +840,7 @@ private fun ViewfinderArea(
                     }
                 }
 
-                // 双重曝光第 1 帧实时叠影（横竖自动对齐）
+                // 双重曝光第 1 帧实时叠影
                 if (state.shootingMode == ShootingMode.DOUBLE_EXP && alignedGhostBitmap != null) {
                     Image(
                         bitmap = alignedGhostBitmap.asImageBitmap(),
@@ -828,27 +924,56 @@ private fun ViewfinderArea(
                     }
                 }
 
-                // 顶部居中：手动曝光偏移胶囊
-                if (isDraggingEv || abs(state.manualEv) > 0.04f) {
-                    val sign = if (state.manualEv > 0.04f) "+" else ""
-                    Box(
+                // 顶部居中：AE/AF LOCK 锁定胶囊 + 手动曝光偏移胶囊
+                val showEvPill = isDraggingEv || abs(state.manualEv) > 0.04f
+                if (state.isAeAfLocked || showEvPill) {
+                    Row(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
-                            .padding(top = if (state.isLandscape) 20.dp else 10.dp)
-                            .graphicsLayer { rotationZ = iconRotation() }
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Color.Black.copy(alpha = 0.58f))
-                            .border(1.dp, RetroCamColors.ActiveYellow.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
-                            .clickable(onClick = onResetEv)
-                            .padding(horizontal = 9.dp, vertical = 3.dp)
+                            .padding(top = if (state.isLandscape) 20.dp else 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = String.format(Locale.US, "EV %s%.1f", sign, state.manualEv),
-                            color = RetroCamColors.ActiveYellow,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace
-                        )
+                        if (state.isAeAfLocked) {
+                            Box(
+                                modifier = Modifier
+                                    .graphicsLayer { rotationZ = iconRotation() }
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(RetroCamColors.ActiveYellow.copy(alpha = 0.22f))
+                                    .border(1.dp, RetroCamColors.ActiveYellow.copy(alpha = 0.85f), RoundedCornerShape(10.dp))
+                                    .clickable(onClick = onUnlockAeAf)
+                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                            ) {
+                                Text(
+                                    text = "LOCK",
+                                    color = RetroCamColors.ActiveYellow,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                        }
+
+                        if (showEvPill) {
+                            val sign = if (state.manualEv > 0.04f) "+" else ""
+                            Box(
+                                modifier = Modifier
+                                    .graphicsLayer { rotationZ = iconRotation() }
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color.Black.copy(alpha = 0.58f))
+                                    .border(1.dp, RetroCamColors.ActiveYellow.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                                    .clickable(onClick = onResetEv)
+                                    .padding(horizontal = 9.dp, vertical = 3.dp)
+                            ) {
+                                Text(
+                                    text = String.format(Locale.US, "EV %s%.1f", sign, state.manualEv),
+                                    color = RetroCamColors.ActiveYellow,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -929,10 +1054,10 @@ private fun ViewfinderArea(
                     }
                 }
 
-                // 底部居中：经典焦段快捷条（每个圆钮原地旋转，横握时数字保持正向）
-                if (!state.isFrontCamera && !state.showStrengthSlider) {
-                    val matchedPreset = FocalLengthPreset.entries.minByOrNull { abs(it.zoomRatio - state.zoomRatio) }
-                    val isNearPreset = matchedPreset != null && abs(matchedPreset.zoomRatio - state.zoomRatio) < 0.08f
+                // 底部居中：经典焦段快捷条（自动识别超广角 + 24/28/35/50/85mm）
+                if (!state.isFrontCamera && !state.showStrengthSlider && !state.showFilmDrawer && focalOptions.isNotEmpty()) {
+                    val matchedPreset = focalOptions.minByOrNull { abs(it.second - state.zoomRatio) }
+                    val isNearPreset = matchedPreset != null && abs(matchedPreset.second - state.zoomRatio) < 0.08f
 
                     Column(
                         modifier = Modifier
@@ -970,19 +1095,19 @@ private fun ViewfinderArea(
                             horizontalArrangement = Arrangement.spacedBy(3.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            FocalLengthPreset.entries.forEach { preset ->
-                                val selected = isNearPreset && matchedPreset == preset
+                            focalOptions.forEach { (mm, zoom) ->
+                                val selected = isNearPreset && matchedPreset?.first == mm
                                 Box(
                                     modifier = Modifier
                                         .size(28.dp)
                                         .graphicsLayer { rotationZ = iconRotation() }
                                         .clip(CircleShape)
                                         .background(if (selected) Color.White.copy(alpha = 0.18f) else Color.Transparent)
-                                        .clickable { onSelectFocal(preset) },
+                                        .clickable { onSelectFocalZoom(zoom) },
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(
-                                        text = "${preset.mm}",
+                                        text = "$mm",
                                         color = if (selected) RetroCamColors.ActiveYellow else Color.White.copy(alpha = 0.72f),
                                         fontSize = 10.sp,
                                         fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Medium,
@@ -994,7 +1119,7 @@ private fun ViewfinderArea(
                     }
                 }
 
-                // 点按对焦框 + 联动 EV 太阳滑轨
+                // 点按对焦框 / 长按双框 AE-AF 锁 + 联动 EV 太阳滑轨
                 val fp = focusPoint
                 if (fp != null && focusAlpha.value > 0.01f) {
                     val boxPx = with(LocalDensity.current) { 70.dp.toPx() }
@@ -1013,8 +1138,21 @@ private fun ViewfinderArea(
                         Box(
                             modifier = Modifier
                                 .size(70.dp)
-                                .border(1.5.dp, RetroCamColors.ActiveYellow, RoundedCornerShape(4.dp))
-                        )
+                                .border(
+                                    width = if (state.isAeAfLocked) 2.dp else 1.5.dp,
+                                    color = RetroCamColors.ActiveYellow,
+                                    shape = RoundedCornerShape(4.dp)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (state.isAeAfLocked) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(58.dp)
+                                        .border(1.dp, RetroCamColors.ActiveYellow.copy(alpha = 0.55f), RoundedCornerShape(3.dp))
+                                )
+                            }
+                        }
                         Box(
                             modifier = Modifier
                                 .padding(start = 8.dp)

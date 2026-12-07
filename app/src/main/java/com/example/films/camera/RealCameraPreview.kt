@@ -6,7 +6,7 @@ import android.content.pm.PackageManager
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CaptureRequest
 import android.opengl.GLES11Ext
-import android.opengl.GLES20
+import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.opengl.Matrix
 import android.util.Log
@@ -24,6 +24,9 @@ import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.core.SurfaceOrientedMeteringPointFactory
+import androidx.camera.core.ZoomState
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -40,6 +43,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.Observer
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.films.model.FilmSpec
 import com.example.films.model.FlashMode
@@ -50,12 +54,18 @@ import javax.microedition.khronos.opengles.GL10
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-/** 相机控制器：供快门按钮触发高清拍照、供取景框触发硬件对焦与曝光补偿 */
+/** 相机控制器：供快门按钮触发高清拍照、供取景框触发硬件对焦/AF-AE锁/曝光补偿与超广角变焦 */
 class RetroCameraController {
     internal var imageCapture: ImageCapture? = null
     internal var camera: Camera? = null
 
     internal var currentTargetRotation: Int = Surface.ROTATION_0
+
+    var minZoomRatio: Float = 1f
+        internal set
+    var maxZoomRatio: Float = 8f
+        internal set
+    var onZoomRangeChanged: ((minZoom: Float, maxZoom: Float) -> Unit)? = null
 
     fun setTargetRotation(surfaceRotation: Int) {
         currentTargetRotation = surfaceRotation
@@ -93,7 +103,7 @@ class RetroCameraController {
         )
     }
 
-    /** nx, ny 为取景框内的归一化坐标 (0f..1f) */
+    /** 点按对焦测光：3 秒后恢复连续对焦 */
     fun focusAt(nx: Float, ny: Float) {
         val cam = camera ?: return
         val factory = SurfaceOrientedMeteringPointFactory(1f, 1f)
@@ -104,11 +114,27 @@ class RetroCameraController {
         cam.cameraControl.startFocusAndMetering(action)
     }
 
+    /** 长按锁定 AF/AE：禁用自动取消，直至手动解锁或重新点按 */
+    fun lockFocusAndExposure(nx: Float, ny: Float) {
+        val cam = camera ?: return
+        val factory = SurfaceOrientedMeteringPointFactory(1f, 1f)
+        val point = factory.createPoint(nx.coerceIn(0f, 1f), ny.coerceIn(0f, 1f))
+        val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+            .disableAutoCancel()
+            .build()
+        cam.cameraControl.startFocusAndMetering(action)
+    }
+
+    /** 解除 AF/AE 锁定，恢复自动连续对焦与测光 */
+    fun unlockFocusAndExposure() {
+        camera?.cameraControl?.cancelFocusAndMetering()
+    }
+
     fun setZoomRatio(targetRatio: Float): Float {
         val cam = camera ?: return 1f
         val zs = cam.cameraInfo.zoomState.value
-        val minZ = zs?.minZoomRatio ?: 1f
-        val maxZ = (zs?.maxZoomRatio ?: 8f).coerceAtMost(10f)
+        val minZ = zs?.minZoomRatio ?: minZoomRatio
+        val maxZ = (zs?.maxZoomRatio ?: maxZoomRatio).coerceAtMost(10f)
         val clamped = targetRatio.coerceIn(minZ, maxZ)
         cam.cameraControl.setZoomRatio(clamped)
         return clamped
@@ -142,6 +168,16 @@ class RetroCameraController {
         if (index == lastEvIndex) return
         lastEvIndex = index
         cam.cameraControl.setExposureCompensationIndex(index)
+    }
+
+    internal fun updateZoomBounds(minZ: Float, maxZ: Float) {
+        val clampedMin = minZ.coerceAtLeast(0.4f)
+        val clampedMax = maxZ.coerceIn(1f, 10f)
+        if (abs(clampedMin - minZoomRatio) > 0.01f || abs(clampedMax - maxZoomRatio) > 0.05f) {
+            minZoomRatio = clampedMin
+            maxZoomRatio = clampedMax
+            onZoomRangeChanged?.invoke(clampedMin, clampedMax)
+        }
     }
 }
 
@@ -189,7 +225,8 @@ fun RealCameraPreview(
     }
     val glSurfaceView = remember {
         GLSurfaceView(context).apply {
-            setEGLContextClientVersion(2)
+            keepScreenOn = true
+            setEGLContextClientVersion(3)
             setRenderer(renderer)
             renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
             renderer.bindView(this)
@@ -198,12 +235,12 @@ fun RealCameraPreview(
 
     val latestEvBias by rememberUpdatedState(film.evBias * strength)
 
-    // 切胶卷时，同步把完整光学配方传给 5-Pass 管线 + 调整硬件曝光
     LaunchedEffect(film, strength) {
         renderer.updateFilm(film, strength)
         controller.setExposureBias(film.evBias * strength)
         glSurfaceView.requestRender()
     }
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -221,62 +258,103 @@ fun RealCameraPreview(
         val mainExecutor = ContextCompat.getMainExecutor(context)
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
         var providerRef: ProcessCameraProvider? = null
+        var boundCameraRef: Camera? = null
+
+        val zoomObserver = Observer<ZoomState> { zs ->
+            controller.updateZoomBounds(zs.minZoomRatio, zs.maxZoomRatio)
+        }
 
         cameraProviderFuture.addListener({
             try {
                 val provider = cameraProviderFuture.get()
                 providerRef = provider
 
-                val previewBuilder = Preview.Builder()
-                Camera2Interop.Extender(previewBuilder)
-                    .setCaptureRequestOption(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
-                    .setCaptureRequestOption(
-                        CaptureRequest.NOISE_REDUCTION_MODE,
-                        CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
-                    )
+                // 统一预览与拍照优先使用传感器原生 4:3 比例，避免各品牌默认 16:9 / 4:3 不一致导致裁切偏移
+                val ratio43Selector = ResolutionSelector.Builder()
+                    .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                    .build()
 
-                val preview = previewBuilder.build().apply {
-                    setSurfaceProvider { request ->
-                        val res = request.resolution
-                        renderer.setCameraBufferSize(res.width, res.height)
-                        st.setDefaultBufferSize(res.width, res.height)
-                        val surface = Surface(st)
-                        request.provideSurface(surface, mainExecutor) {
-                            surface.release()
+                fun buildUseCases(useCamera2Tuning: Boolean): Pair<Preview, ImageCapture> {
+                    val previewBuilder = Preview.Builder()
+                        .setResolutionSelector(ratio43Selector)
+                    val imageCaptureBuilder = ImageCapture.Builder()
+                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                        .setResolutionSelector(ratio43Selector)
+
+                    if (useCamera2Tuning) {
+                        Camera2Interop.Extender(previewBuilder)
+                            .setCaptureRequestOption(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+                            .setCaptureRequestOption(
+                                CaptureRequest.NOISE_REDUCTION_MODE,
+                                CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
+                            )
+                        Camera2Interop.Extender(imageCaptureBuilder)
+                            .setCaptureRequestOption(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+                            .setCaptureRequestOption(
+                                CaptureRequest.NOISE_REDUCTION_MODE,
+                                CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
+                            )
+                    }
+
+                    val p = previewBuilder.build().apply {
+                        setSurfaceProvider { request ->
+                            val res = request.resolution
+                            renderer.setCameraBufferSize(res.width, res.height)
+                            st.setDefaultBufferSize(res.width, res.height)
+                            val surface = Surface(st)
+                            request.provideSurface(surface, mainExecutor) {
+                                surface.release()
+                            }
                         }
                     }
+                    return p to imageCaptureBuilder.build()
                 }
 
-                val imageCaptureBuilder = ImageCapture.Builder()
-                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-                Camera2Interop.Extender(imageCaptureBuilder)
-                    .setCaptureRequestOption(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
-                    .setCaptureRequestOption(
-                        CaptureRequest.NOISE_REDUCTION_MODE,
-                        CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
-                    )
-                val imageCapture = imageCaptureBuilder.build()
-
-                val selector = if (isFrontCamera) {
+                val preferredSelector = if (isFrontCamera) {
                     CameraSelector.DEFAULT_FRONT_CAMERA
                 } else {
                     CameraSelector.DEFAULT_BACK_CAMERA
                 }
+                val selector = when {
+                    provider.hasCamera(preferredSelector) -> preferredSelector
+                    provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) -> CameraSelector.DEFAULT_BACK_CAMERA
+                    else -> CameraSelector.DEFAULT_FRONT_CAMERA
+                }
 
-                provider.unbindAll()
-                val boundCamera = provider.bindToLifecycle(lifecycleOwner, selector, preview, imageCapture)
+                // 优先尝试关锐化/降噪绑定；遇极少数老旧/特殊 HAL 不兼容时自动降级重试标准绑定
+                var imageCapture: ImageCapture
+                val boundCamera = try {
+                    val (preview, capture) = buildUseCases(useCamera2Tuning = true)
+                    imageCapture = capture
+                    provider.unbindAll()
+                    provider.bindToLifecycle(lifecycleOwner, selector, preview, capture)
+                } catch (c2Err: Exception) {
+                    Log.w("RetroCam", "Camera2 扩展参数绑定失败，降级为标准 CameraX 绑定", c2Err)
+                    val (preview, capture) = buildUseCases(useCamera2Tuning = false)
+                    imageCapture = capture
+                    provider.unbindAll()
+                    provider.bindToLifecycle(lifecycleOwner, selector, preview, capture)
+                }
+                boundCameraRef = boundCamera
+
                 controller.imageCapture = imageCapture
                 imageCapture.targetRotation = controller.currentTargetRotation
                 controller.lastEvIndex = null
                 controller.manualEv = 0f
                 controller.camera = boundCamera
                 controller.setExposureBias(latestEvBias)
+
+                boundCamera.cameraInfo.zoomState.value?.let { zs ->
+                    controller.updateZoomBounds(zs.minZoomRatio, zs.maxZoomRatio)
+                }
+                boundCamera.cameraInfo.zoomState.observe(lifecycleOwner, zoomObserver)
             } catch (e: Exception) {
                 Log.e("RetroCam", "CameraX 绑定失败", e)
             }
         }, mainExecutor)
 
         onDispose {
+            boundCameraRef?.cameraInfo?.zoomState?.removeObserver(zoomObserver)
             controller.imageCapture = null
             controller.lastEvIndex = null
             controller.camera = null
@@ -329,13 +407,13 @@ private class CameraOpticalRenderer(
         pipeline.init()
 
         val ids = IntArray(1)
-        GLES20.glGenTextures(1, ids, 0)
+        GLES30.glGenTextures(1, ids, 0)
         cameraTexId = ids[0]
-        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTexId)
-        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTexId)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
 
         val st = SurfaceTexture(cameraTexId).apply {
             setOnFrameAvailableListener {
@@ -368,7 +446,6 @@ private class CameraOpticalRenderer(
         val scaleX = if (camRatio > viewRatio) camRatio / viewRatio else 1f
         val scaleY = if (camRatio < viewRatio) viewRatio / camRatio else 1f
 
-        // 每 3 帧微动一次颗粒种子，模拟 12~16fps 胶片颗粒呼吸感且不闪眼
         frameCounter++
         val grainSeed = ((frameCounter / 3) % 97).toFloat()
 

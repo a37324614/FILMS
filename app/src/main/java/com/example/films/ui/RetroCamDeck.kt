@@ -3,7 +3,9 @@ package com.example.films.ui
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
@@ -12,6 +14,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -24,6 +27,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -34,25 +38,37 @@ import com.example.films.model.FilmCategory
 import com.example.films.model.FilmSpec
 import com.example.films.model.RetroCamUiState
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
+/**
+ * 极简可折叠机身底盘（类 Dazz 风格）：
+ * 默认只保留「胶卷抽屉胶囊 + 相册/快门/翻转」三键，最大化取景框视野；
+ * 轻点胶卷胶囊或上滑底盘即可浮出胶卷抽屉，不挤压重建 OpenGL 取景器。
+ */
 @Composable
 internal fun CameraDeck(
     state: RetroCamUiState,
     iconRotation: () -> Float = { 0f },
+    isFilmDrawerOpen: Boolean = false,
+    onToggleFilmDrawer: () -> Unit = {},
+    onOpenFilmDrawer: () -> Unit = {},
+    onCloseFilmDrawer: () -> Unit = {},
     onOpenAlbum: () -> Unit,
     onShoot: () -> Unit,
-    onFlip: () -> Unit,
-    onSelectCategory: (FilmCategory) -> Unit,
-    onSelectFilm: (Int) -> Unit,
-    onOpenLibrary: () -> Unit
+    onFlip: () -> Unit
 ) {
     val film = state.currentFilm
     val c1Anim by animateColorAsState(film.c1, tween(400), label = "c1")
     val c2Anim by animateColorAsState(film.c2, tween(400), label = "c2")
     val btnAnim by animateColorAsState(film.activeShutterColor, tween(400), label = "btn")
+    val chevronRot by animateFloatAsState(
+        targetValue = if (isFilmDrawerOpen) 180f else 0f,
+        animationSpec = tween(220, easing = FastOutSlowInEasing),
+        label = "drawerChevron"
+    )
 
     val flipIconRotState = animateFloatAsState(
         targetValue = state.flipTrigger * 180f,
@@ -68,28 +84,42 @@ internal fun CameraDeck(
         }
     }
 
+    val latestOpen by rememberUpdatedState(onOpenFilmDrawer)
+    val latestClose by rememberUpdatedState(onCloseFilmDrawer)
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(topStart = 30.dp, topEnd = 30.dp))
+            .clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
             .background(RetroCamColors.DeckBg)
             .drawBehind {
                 drawRect(
                     Brush.verticalGradient(
                         0f to Color.White.copy(alpha = 0.08f),
-                        0.3f to Color.Transparent,
-                        1f to Color.Black.copy(alpha = 0.22f)
+                        0.35f to Color.Transparent,
+                        1f to Color.Black.copy(alpha = 0.24f)
                     )
                 )
             }
+            .pointerInput(Unit) {
+                var totalDragY = 0f
+                detectVerticalDragGestures(
+                    onDragStart = { totalDragY = 0f },
+                    onVerticalDrag = { _, dragAmount -> totalDragY += dragAmount },
+                    onDragEnd = {
+                        if (totalDragY < -36f) latestOpen()
+                        else if (totalDragY > 36f) latestClose()
+                    }
+                )
+            }
             .navigationBarsPadding()
-            .padding(bottom = 10.dp),
+            .padding(bottom = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         // 顶部双色胶卷指示条
         Row(
             modifier = Modifier
-                .width(110.dp)
+                .width(104.dp)
                 .height(3.dp)
                 .clip(RoundedCornerShape(bottomStart = 3.dp, bottomEnd = 3.dp))
         ) {
@@ -97,18 +127,74 @@ internal fun CameraDeck(
             Box(Modifier.weight(1f).fillMaxHeight().background(c2Anim))
         }
 
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(8.dp))
+
+        // 折叠抽屉快捷胶囊：显示当前胶卷名，轻点或上滑即可展开/收起胶卷抽屉
+        val pct = (state.currentStrength * 100f).roundToInt()
+        Row(
+            modifier = Modifier
+                .height(28.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(
+                    if (isFilmDrawerOpen) Color.White.copy(alpha = 0.11f)
+                    else Color.White.copy(alpha = 0.055f)
+                )
+                .border(
+                    width = 1.dp,
+                    color = if (isFilmDrawerOpen) Color.White.copy(alpha = 0.26f) else Color.White.copy(alpha = 0.11f),
+                    shape = RoundedCornerShape(14.dp)
+                )
+                .clickable(onClick = onToggleFilmDrawer)
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(btnAnim)
+            )
+            Text(
+                text = film.name,
+                color = RetroCamColors.InkPrimary,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                letterSpacing = 0.6.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (pct < 100) {
+                Text(
+                    text = "$pct%",
+                    color = btnAnim,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+            Text(
+                text = "⌃",
+                color = RetroCamColors.InkSecondary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.graphicsLayer { rotationZ = chevronRot }
+            )
+        }
+
+        Spacer(Modifier.height(4.dp))
 
         // 主操作栏：相册缩略图 | 机械快门 | 翻转镜头
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(96.dp)
+                .height(94.dp)
                 .padding(horizontal = 34.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // 左下角相册缩略图
+            // 左下角相册缩略图（后台异步冲洗时叠加轻量进度环）
             Box(
                 modifier = Modifier
                     .size(52.dp)
@@ -132,6 +218,20 @@ internal fun CameraDeck(
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
                     )
+                }
+                if (state.pendingDevelopCount > 0) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.38f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            color = RetroCamColors.ActiveYellow,
+                            strokeWidth = 2.dp
+                        )
+                    }
                 }
             }
 
@@ -159,13 +259,66 @@ internal fun CameraDeck(
                 )
             }
         }
+    }
+}
 
-        // 分类标签栏（固定 44dp 高度避免横竖切换挤压重建 OpenGL，胶囊丝滑原地旋转）
+/**
+ * 浮层式胶卷抽屉（覆盖在取景框底部边缘，不改变 GLSurfaceView 高度，零闪烁零重建）
+ */
+@Composable
+internal fun FilmDrawerPanel(
+    state: RetroCamUiState,
+    iconRotation: () -> Float = { 0f },
+    onSelectCategory: (FilmCategory) -> Unit,
+    onSelectFilm: (Int) -> Unit,
+    onScrollSelectFilm: (Int) -> Unit = onSelectFilm,
+    onOpenLibrary: () -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val latestClose by rememberUpdatedState(onClose)
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .shadow(16.dp, RoundedCornerShape(22.dp))
+            .clip(RoundedCornerShape(22.dp))
+            .background(Color(0xF01B1B1D))
+            .border(1.dp, RetroCamColors.HairlineBorder, RoundedCornerShape(22.dp))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = {}
+            )
+            .pointerInput(Unit) {
+                var dragY = 0f
+                detectVerticalDragGestures(
+                    onDragStart = { dragY = 0f },
+                    onVerticalDrag = { _, amount -> dragY += amount },
+                    onDragEnd = { if (dragY > 42f) latestClose() }
+                )
+            }
+            .padding(top = 6.dp, bottom = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        // 顶部下滑收起抓手
+        Box(
+            modifier = Modifier
+                .width(34.dp)
+                .height(3.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(Color.White.copy(alpha = 0.24f))
+                .clickable(onClick = onClose)
+        )
+
+        // 分类标签栏（支持窄屏/折叠屏外屏横向滚动防截断）
         Row(
             modifier = Modifier
-                .height(44.dp)
-                .padding(horizontal = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                .fillMaxWidth()
+                .height(40.dp)
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically
         ) {
             FilmCategory.entries.forEach { cat ->
@@ -176,19 +329,20 @@ internal fun CameraDeck(
                         .clip(RoundedCornerShape(12.dp))
                         .background(if (selected) RetroCamColors.InkPrimary else Color.Transparent)
                         .clickable { onSelectCategory(cat) }
-                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
                 ) {
                     Text(
                         text = cat.label,
                         color = if (selected) Color(0xFF111111) else RetroCamColors.InkSecondary,
                         fontSize = 10.sp,
-                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                        maxLines = 1
                     )
                 }
             }
         }
 
-        // 横向吸附胶卷条
+        // 横向吸附胶卷条（支持滑停自动切卷）
         FilmStrip(
             films = state.allFilms,
             selectedCategory = state.selectedCategory,
@@ -196,6 +350,7 @@ internal fun CameraDeck(
             filmStrengths = state.filmStrengths,
             iconRotation = iconRotation,
             onSelectFilm = onSelectFilm,
+            onScrollSelectFilm = onScrollSelectFilm,
             onOpenLibrary = onOpenLibrary
         )
     }
@@ -278,6 +433,7 @@ private fun FilmStrip(
     filmStrengths: Map<String, Float>,
     iconRotation: () -> Float = { 0f },
     onSelectFilm: (Int) -> Unit,
+    onScrollSelectFilm: (Int) -> Unit,
     onOpenLibrary: () -> Unit
 ) {
     val visibleEntries = remember(films, selectedCategory) {
@@ -288,10 +444,51 @@ private fun FilmStrip(
     val listState = rememberLazyListState()
     val snapBehavior = rememberSnapFlingBehavior(lazyListState = listState)
 
+    val latestEntries by rememberUpdatedState(visibleEntries)
+    val latestSelectedIndex by rememberUpdatedState(selectedFilmIndex)
+    val latestOnScrollSelect by rememberUpdatedState(onScrollSelectFilm)
+
+    // 首次展开抽屉时直接定位到当前胶卷，避免每次打开都从第 1 卷滚一遍
+    var initialScrolled by remember { mutableStateOf(false) }
+
+    var userDragged by remember { mutableStateOf(false) }
+    LaunchedEffect(listState.interactionSource) {
+        listState.interactionSource.interactions.collect { interaction ->
+            if (interaction is DragInteraction.Start) {
+                userDragged = true
+            }
+        }
+    }
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress }
+            .collect { inProgress ->
+                if (!inProgress && userDragged) {
+                    userDragged = false
+                    val layoutInfo = listState.layoutInfo
+                    val viewportCenter = (layoutInfo.viewportStartOffset + layoutInfo.viewportEndOffset) / 2
+                    val centered = layoutInfo.visibleItemsInfo.minByOrNull { item ->
+                        abs((item.offset + item.size / 2) - viewportCenter)
+                    }
+                    val idx = centered?.index
+                    if (idx != null && idx in latestEntries.indices) {
+                        val realIdx = latestEntries[idx].first
+                        if (realIdx != latestSelectedIndex) {
+                            latestOnScrollSelect(realIdx)
+                        }
+                    }
+                }
+            }
+    }
+
     LaunchedEffect(selectedFilmIndex, selectedCategory) {
         val pos = visibleEntries.indexOfFirst { it.first == selectedFilmIndex }
         if (pos >= 0) {
-            listState.animateScrollToItem(pos)
+            if (!initialScrolled) {
+                initialScrolled = true
+                listState.scrollToItem(pos)
+            } else {
+                listState.animateScrollToItem(pos)
+            }
         }
     }
 

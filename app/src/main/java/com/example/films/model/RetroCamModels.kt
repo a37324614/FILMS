@@ -2,12 +2,12 @@ package com.example.films.model
 
 import android.graphics.Bitmap
 import android.net.Uri
+import android.view.Surface
 import androidx.compose.ui.graphics.Color
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
-import java.util.Calendar
-import android.view.Surface
 
 enum class FilmCategory(val label: String) {
     ALL("全部"),
@@ -31,20 +31,20 @@ enum class AspectRatioMode(val label: String, val ratio: Float) {
     R1_1("1:1", 1f),
     R9_16("9:16", 9f / 16f),
     R4_3("4:3", 4f / 3f),
-
     XPAN("XPAN", 65f / 24f);
 
     fun next(): AspectRatioMode = entries[(ordinal + 1) % entries.size]
+
     fun outputRatio(isLandscape: Boolean): Float = when {
         this == XPAN -> ratio
         isLandscape -> 1f / ratio
         else -> ratio
     }
+
     fun viewfinderRatio(isLandscape: Boolean): Float = when {
         this == XPAN && isLandscape -> 1f / ratio
         else -> ratio
     }
-
 }
 
 data class FilmSpec(
@@ -62,7 +62,7 @@ data class FilmSpec(
     val isPack: Boolean = false,
     val isPolaroidFrame: Boolean = false,
     val shutterColor: Color? = null,
-    // ===== 类 Dazz 光学与曝光配方 =====
+    // ===== 光学与曝光配方 =====
     val halation: Float = 0.15f,
     val bloom: Float = 0.20f,
     val chromaticAberration: Float = 0.15f,
@@ -87,6 +87,7 @@ data class CapturedShot(
     fun formattedTime(): String = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(timestamp))
     fun formattedDateStamp(): String = SimpleDateFormat("''yy MM dd", Locale.getDefault()).format(Date(timestamp))
 }
+
 data class RetroCamUiState(
     val selectedFilmIndex: Int = 0,
     val selectedCategory: FilmCategory = FilmCategory.ALL,
@@ -105,9 +106,9 @@ data class RetroCamUiState(
     val flipTrigger: Int = 0,
     val viewerShot: CapturedShot? = null,
     val toastMessage: String? = null,
-    // ===== 新增：每卷胶片的独立影响度 & 滑动条开关 =====
     val filmStrengths: Map<String, Float> = emptyMap(),
     val showStrengthSlider: Boolean = false,
+    val showFilmDrawer: Boolean = false,
     val customFilms: List<FilmSpec> = emptyList(),
     val showFilmLibrary: Boolean = false,
     val isImportingLut: Boolean = false,
@@ -117,7 +118,11 @@ data class RetroCamUiState(
     val settings: RetroCamSettings = RetroCamSettings(),
     val showSettings: Boolean = false,
     val zoomRatio: Float = 1f,
+    val minZoomRatio: Float = 1f,
+    val maxZoomRatio: Float = 8f,
     val manualEv: Float = 0f,
+    val isAeAfLocked: Boolean = false,
+    val pendingDevelopCount: Int = 0,
     val shootingMode: ShootingMode = ShootingMode.NORMAL,
     val stagedFirstBitmap: Bitmap? = null,
     val deviceSurfaceRotation: Int = Surface.ROTATION_0,
@@ -126,11 +131,10 @@ data class RetroCamUiState(
 ) {
     val isLandscape: Boolean
         get() = deviceSurfaceRotation == Surface.ROTATION_90 ||
-                deviceSurfaceRotation == Surface.ROTATION_270
+            deviceSurfaceRotation == Surface.ROTATION_270
     val allFilms: List<FilmSpec> get() = RETRO_FILMS + customFilms
     val currentFilm: FilmSpec get() = allFilms[selectedFilmIndex.coerceIn(allFilms.indices)]
     val currentStrength: Float get() = filmStrengths[currentFilm.lutId] ?: 1f
-
 }
 
 enum class DateYearMode(val label: String) {
@@ -202,6 +206,25 @@ enum class ShootingMode(val label: String, val badge: String) {
 }
 
 val RETRO_FILMS = listOf(
+    FilmSpec(
+        "gr_positive", "RICOH", "GR POSITIVE", 100, FilmCategory.SLIDE,
+        Color(0xFF1C1D20), Color(0xFF1E5AA8), Color(0xFFFFFFFF),
+        grain = .10f, leak = 0f, vignette = .35f,
+        halation = .03f, bloom = .08f, chromaticAberration = .04f, fadeBlack = .00f, evBias = -0.4f
+    ),
+    FilmSpec(
+        "gr_negative", "RICOH", "GR NEGATIVE", 200, FilmCategory.NEG,
+        Color(0xFF232528), Color(0xFF6EA3B0), Color(0xFF14181A),
+        grain = .15f, leak = 0f, vignette = .20f,
+        halation = .00f, bloom = .15f, chromaticAberration = .05f, fadeBlack = .02f, evBias = 0.0f
+    ),
+    FilmSpec(
+        "gr_hibw", "RICOH", "GR HI-BW", 400, FilmCategory.BW,
+        Color(0xFF101012), Color(0xFFEBEBEB), Color(0xFF101012),
+        grain = .45f, leak = 0f, vignette = .55f,
+        shutterColor = Color(0xFFEEEEEE),
+        halation = .00f, bloom = .05f, chromaticAberration = .04f, fadeBlack = .00f, evBias = -0.5f
+    ),
     FilmSpec(
         "portra400", "KODAK", "PORTRA 400", 400, FilmCategory.NEG,
         Color(0xFFF2EDE2), Color(0xFFE8742A), Color(0xFFE8742A),

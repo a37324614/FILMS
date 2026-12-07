@@ -20,6 +20,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -32,15 +33,37 @@ data class ProcessedPhotoResult(
     val thumbBitmap: Bitmap
 )
 
+/** 从 CameraX ImageProxy 立即抽离的轻量帧数据，抽离后马上关闭 ImageProxy 以支持高速连拍 */
+data class RawCapturedFrame(
+    val jpegBytes: ByteArray,
+    val rotationDegrees: Int
+)
+
+/** 写入成片 JPEG 的 EXIF 胶卷配方备注 */
+data class PhotoExifMeta(
+    val strength: Float = 1f,
+    val ratioLabel: String = "3:4",
+    val modeLabel: String = "单张"
+)
+
 object RetroCamPhotoProcessor {
 
     private const val MAX_OUTPUT_EDGE = 2400
     private val glRenderMutex = Mutex()
 
-    /**
-     * 相机拍照冲洗管线：
-     * 解码旋转/镜像 -> 画幅裁切 -> EGL 5-Pass 光学冲洗 -> 日期/拍立得边框 -> 写入系统相册
-     */
+    /** 立即复制 JPEG 字节并释放 ImageProxy 缓冲区，供异步冲洗队列使用 */
+    fun extractRawFrame(imageProxy: ImageProxy): RawCapturedFrame {
+        val rotationDegrees = imageProxy.imageInfo.rotationDegrees
+        val jpegBytes = try {
+            val buffer = imageProxy.planes[0].buffer
+            ByteArray(buffer.remaining()).also { buffer.get(it) }
+        } finally {
+            imageProxy.close()
+        }
+        return RawCapturedFrame(jpegBytes, rotationDegrees)
+    }
+
+    /** 相机拍照冲洗管线（ImageProxy 兼容入口） */
     suspend fun developAndSave(
         context: Context,
         imageProxy: ImageProxy,
@@ -52,57 +75,78 @@ object RetroCamPhotoProcessor {
         timestamp: Long,
         settings: RetroCamSettings = RetroCamSettings(),
         targetRatio: Float = ratioMode.ratio
+    ): ProcessedPhotoResult {
+        val rawFrame = extractRawFrame(imageProxy)
+        return developRawAndSave(
+            context = context,
+            rawFrame = rawFrame,
+            film = film,
+            strength = strength,
+            ratioMode = ratioMode,
+            isFrontCamera = isFrontCamera,
+            showDate = showDate,
+            timestamp = timestamp,
+            settings = settings,
+            targetRatio = targetRatio
+        )
+    }
+
+    /** 异步冲洗队列核心入口：解码 -> 旋转/镜像 -> 裁切 -> EGL 5-Pass -> 边框/日期 -> 写 EXIF 存盘 */
+    suspend fun developRawAndSave(
+        context: Context,
+        rawFrame: RawCapturedFrame,
+        film: FilmSpec,
+        strength: Float = 1f,
+        ratioMode: AspectRatioMode,
+        isFrontCamera: Boolean,
+        showDate: Boolean,
+        timestamp: Long,
+        settings: RetroCamSettings = RetroCamSettings(),
+        targetRatio: Float = ratioMode.ratio
     ): ProcessedPhotoResult = withContext(Dispatchers.Default) {
-        val rotationDegrees = imageProxy.imageInfo.rotationDegrees
-        val jpegBytes = try {
-            val buffer = imageProxy.planes[0].buffer
-            ByteArray(buffer.remaining()).also { buffer.get(it) }
-        } finally {
-            imageProxy.close()
-        }
-
-        val rawBitmap = decodeSampledBitmap(jpegBytes, MAX_OUTPUT_EDGE)
-            ?: error("无法解码相机 JPEG 数据")
-
-        val oriented = orientBitmap(rawBitmap, rotationDegrees, isFrontCamera && settings.mirrorFrontCamera)
-        if (oriented !== rawBitmap) rawBitmap.recycle()
-
-        val cropped = cropToRatio(oriented, targetRatio)
-        if (cropped !== oriented) oriented.recycle()
+        val cropped = prepareRawBitmap(rawFrame, targetRatio, isFrontCamera, settings)
 
         val developed = glRenderMutex.withLock {
             OffscreenFilmRenderer.render(context, cropped, film, strength)
         }
         cropped.recycle()
 
-        val finalBitmap = compositeFrameAndDate(developed, film, showDate, timestamp,settings)
+        val finalBitmap = compositeFrameAndDate(developed, film, showDate, timestamp, settings)
         if (finalBitmap !== developed) developed.recycle()
 
-        val savedUri = saveToMediaStore(context, finalBitmap, film, timestamp)
+        val meta = PhotoExifMeta(
+            strength = strength,
+            ratioLabel = ratioMode.label,
+            modeLabel = "单张"
+        )
+        val savedUri = saveToMediaStore(context, finalBitmap, film, timestamp, meta)
         val thumb = createThumbnail(finalBitmap, 220)
         finalBitmap.recycle()
 
         ProcessedPhotoResult(savedUri = savedUri, thumbBitmap = thumb)
     }
 
-    /** 仅解码、旋转并按画幅裁切，不跑滤镜（用于双曝第 1 帧 / 第 2 帧底图准备） */
+    /** 仅解码、旋转并按画幅裁切，不跑滤镜（ImageProxy 入口） */
     suspend fun prepareRawFrame(
         imageProxy: ImageProxy,
         targetRatio: Float,
         isFrontCamera: Boolean,
         settings: RetroCamSettings = RetroCamSettings()
-    ): Bitmap = withContext(Dispatchers.Default) {
-        val rotationDegrees = imageProxy.imageInfo.rotationDegrees
-        val jpegBytes = try {
-            val buffer = imageProxy.planes[0].buffer
-            ByteArray(buffer.remaining()).also { buffer.get(it) }
-        } finally {
-            imageProxy.close()
-        }
+    ): Bitmap {
+        val rawFrame = extractRawFrame(imageProxy)
+        return prepareRawBitmap(rawFrame, targetRatio, isFrontCamera, settings)
+    }
 
-        val rawBitmap = decodeSampledBitmap(jpegBytes, MAX_OUTPUT_EDGE)
+    /** 仅解码、旋转并按画幅裁切，不跑滤镜（RawCapturedFrame 入口） */
+    suspend fun prepareRawBitmap(
+        rawFrame: RawCapturedFrame,
+        targetRatio: Float,
+        isFrontCamera: Boolean,
+        settings: RetroCamSettings = RetroCamSettings()
+    ): Bitmap = withContext(Dispatchers.Default) {
+        val rawBitmap = decodeSampledBitmap(rawFrame.jpegBytes, MAX_OUTPUT_EDGE)
             ?: error("无法解码相机 JPEG 数据")
-        val oriented = orientBitmap(rawBitmap, rotationDegrees, isFrontCamera && settings.mirrorFrontCamera)
+        val oriented = orientBitmap(rawBitmap, rawFrame.rotationDegrees, isFrontCamera && settings.mirrorFrontCamera)
         if (oriented !== rawBitmap) rawBitmap.recycle()
 
         val cropped = cropToRatio(oriented, targetRatio)
@@ -110,7 +154,7 @@ object RetroCamPhotoProcessor {
         cropped
     }
 
-    /** 双重曝光：将两张未冲洗底图做胶片滤色叠加，再统一走 5-Pass 光学冲洗（颗粒与红晕融为一体） */
+    /** 双重曝光（ImageProxy 兼容入口） */
     suspend fun mergeDoubleExposureAndSave(
         context: Context,
         firstRaw: Bitmap,
@@ -121,9 +165,37 @@ object RetroCamPhotoProcessor {
         showDate: Boolean,
         timestamp: Long,
         settings: RetroCamSettings = RetroCamSettings()
+    ): ProcessedPhotoResult {
+        val secondRawFrame = extractRawFrame(secondProxy)
+        return mergeDoubleExposureRawAndSave(
+            context = context,
+            firstRaw = firstRaw,
+            secondRawFrame = secondRawFrame,
+            film = film,
+            strength = strength,
+            ratioLabel = "双曝",
+            isFrontCamera = isFrontCamera,
+            showDate = showDate,
+            timestamp = timestamp,
+            settings = settings
+        )
+    }
+
+    /** 双重曝光：两张未冲洗底图滤色叠加后，统一走 5-Pass 光学冲洗并写入 EXIF */
+    suspend fun mergeDoubleExposureRawAndSave(
+        context: Context,
+        firstRaw: Bitmap,
+        secondRawFrame: RawCapturedFrame,
+        film: FilmSpec,
+        strength: Float,
+        ratioLabel: String = "3:4",
+        isFrontCamera: Boolean,
+        showDate: Boolean,
+        timestamp: Long,
+        settings: RetroCamSettings = RetroCamSettings()
     ): ProcessedPhotoResult = withContext(Dispatchers.Default) {
         val firstRatio = firstRaw.width.toFloat() / firstRaw.height.toFloat()
-        val secondRaw = prepareRawFrame(secondProxy, firstRatio, isFrontCamera, settings)
+        val secondRaw = prepareRawBitmap(secondRawFrame, firstRatio, isFrontCamera, settings)
 
         val w = firstRaw.width
         val h = firstRaw.height
@@ -131,7 +203,6 @@ object RetroCamPhotoProcessor {
         val canvas = Canvas(blended)
         canvas.drawColor(Color.BLACK)
 
-        // 模拟两次略欠曝叠加（各 0.84 衰减 + Screen 滤色），保留暗部细节且高光不过曝
         val attenMatrix = ColorMatrix().apply { setScale(0.84f, 0.84f, 0.84f, 1f) }
         val p1 = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
             colorFilter = ColorMatrixColorFilter(attenMatrix)
@@ -153,14 +224,19 @@ object RetroCamPhotoProcessor {
         val finalBitmap = compositeFrameAndDate(developed, film, showDate, timestamp, settings)
         if (finalBitmap !== developed) developed.recycle()
 
-        val savedUri = saveToMediaStore(context, finalBitmap, film, timestamp)
+        val meta = PhotoExifMeta(
+            strength = strength,
+            ratioLabel = ratioLabel,
+            modeLabel = "双重曝光"
+        )
+        val savedUri = saveToMediaStore(context, finalBitmap, film, timestamp, meta)
         val thumb = createThumbnail(finalBitmap, 220)
         finalBitmap.recycle()
 
         ProcessedPhotoResult(savedUri = savedUri, thumbBitmap = thumb)
     }
 
-    /** 半格双联第 1 帧：裁成经典 18×24mm (3:4) 竖格并直接完成 5-Pass 冲洗（允许第 2 帧换卷） */
+    /** 半格双联第 1 帧（ImageProxy 兼容入口） */
     suspend fun developHalfFrameSingle(
         context: Context,
         imageProxy: ImageProxy,
@@ -169,8 +245,22 @@ object RetroCamPhotoProcessor {
         isFrontCamera: Boolean,
         targetRatio: Float = 0.75f,
         settings: RetroCamSettings = RetroCamSettings()
+    ): Bitmap {
+        val rawFrame = extractRawFrame(imageProxy)
+        return developHalfFrameRawSingle(context, rawFrame, film, strength, isFrontCamera, targetRatio, settings)
+    }
+
+    /** 半格双联单格冲洗（RawCapturedFrame 入口） */
+    suspend fun developHalfFrameRawSingle(
+        context: Context,
+        rawFrame: RawCapturedFrame,
+        film: FilmSpec,
+        strength: Float,
+        isFrontCamera: Boolean,
+        targetRatio: Float = 0.75f,
+        settings: RetroCamSettings = RetroCamSettings()
     ): Bitmap = withContext(Dispatchers.Default) {
-        val cropped = prepareRawFrame(imageProxy, targetRatio, isFrontCamera, settings)
+        val cropped = prepareRawBitmap(rawFrame, targetRatio, isFrontCamera, settings)
         val developed = glRenderMutex.withLock {
             OffscreenFilmRenderer.render(context, cropped, film, strength)
         }
@@ -178,6 +268,7 @@ object RetroCamPhotoProcessor {
         developed
     }
 
+    /** 半格双联第 2 帧（ImageProxy 兼容入口） */
     suspend fun mergeHalfFrameAndSave(
         context: Context,
         leftDeveloped: Bitmap,
@@ -188,16 +279,41 @@ object RetroCamPhotoProcessor {
         showDate: Boolean,
         timestamp: Long,
         settings: RetroCamSettings = RetroCamSettings()
+    ): ProcessedPhotoResult {
+        val secondRawFrame = extractRawFrame(secondProxy)
+        return mergeHalfFrameRawAndSave(
+            context = context,
+            leftDeveloped = leftDeveloped,
+            secondRawFrame = secondRawFrame,
+            film = film,
+            strength = strength,
+            isFrontCamera = isFrontCamera,
+            showDate = showDate,
+            timestamp = timestamp,
+            settings = settings
+        )
+    }
+
+    /** 半格双联拼合冲洗并写入 EXIF */
+    suspend fun mergeHalfFrameRawAndSave(
+        context: Context,
+        leftDeveloped: Bitmap,
+        secondRawFrame: RawCapturedFrame,
+        film: FilmSpec,
+        strength: Float,
+        isFrontCamera: Boolean,
+        showDate: Boolean,
+        timestamp: Long,
+        settings: RetroCamSettings = RetroCamSettings()
     ): ProcessedPhotoResult = withContext(Dispatchers.Default) {
         val isHorizontalSingle = leftDeveloped.width > leftDeveloped.height
         val singleRatio = if (isHorizontalSingle) 4f / 3f else 3f / 4f
-        val rightDeveloped = developHalfFrameSingle(
-            context, secondProxy, film, strength, isFrontCamera, singleRatio, settings
+        val rightDeveloped = developHalfFrameRawSingle(
+            context, secondRawFrame, film, strength, isFrontCamera, singleRatio, settings
         )
 
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         val diptych = if (!isHorizontalSingle) {
-            // 竖握：经典左右 3:4 半格双联
             val frameH = minOf(leftDeveloped.height, rightDeveloped.height).coerceAtMost(1800)
             val frameW = (frameH * 0.75f).roundToInt().coerceAtLeast(1)
             val border = (frameH * 0.032f).roundToInt().coerceAtLeast(10)
@@ -210,7 +326,6 @@ object RetroCamPhotoProcessor {
                 c.drawBitmap(rightDeveloped, null, Rect(rx, border, rx + frameW, border + frameH), paint)
             }
         } else {
-            // 横握：经典上下 4:3 电影双联胶片条
             val frameW = minOf(leftDeveloped.width, rightDeveloped.width).coerceAtMost(1800)
             val frameH = (frameW * 0.75f).roundToInt().coerceAtLeast(1)
             val border = (frameW * 0.032f).roundToInt().coerceAtLeast(10)
@@ -228,14 +343,19 @@ object RetroCamPhotoProcessor {
         val finalBitmap = compositeFrameAndDate(diptych, film, showDate, timestamp, settings)
         if (finalBitmap !== diptych) diptych.recycle()
 
-        val savedUri = saveToMediaStore(context, finalBitmap, film, timestamp)
+        val meta = PhotoExifMeta(
+            strength = strength,
+            ratioLabel = if (isHorizontalSingle) "双格竖条" else "双格横联",
+            modeLabel = "半格双联"
+        )
+        val savedUri = saveToMediaStore(context, finalBitmap, film, timestamp, meta)
         val thumb = createThumbnail(finalBitmap, 220)
         finalBitmap.recycle()
 
         ProcessedPhotoResult(savedUri = savedUri, thumbBitmap = thumb)
     }
 
-    /** 供旧照导入暗房使用：按 EXIF 方向解码轻量底图（用于实时切换胶卷预览） */
+    /** 供旧照导入暗房使用：按 EXIF 方向解码轻量底图 */
     suspend fun decodeOrientedFromUri(
         context: Context,
         uri: Uri,
@@ -283,12 +403,12 @@ object RetroCamPhotoProcessor {
         }
         if (cropped !== sourceBitmap) cropped.recycle()
 
-        val composed = compositeFrameAndDate(developed, film, showDate, timestamp,settings)
+        val composed = compositeFrameAndDate(developed, film, showDate, timestamp, settings)
         if (composed !== developed) developed.recycle()
         composed
     }
 
-    /** 旧照高清冲洗并保存到系统相册 Pictures/RetroCam */
+    /** 旧照高清冲洗并保存到系统相册 Pictures/RetroCam（附带 EXIF 胶卷备注） */
     suspend fun developUriAndSave(
         context: Context,
         uri: Uri,
@@ -310,10 +430,15 @@ object RetroCamPhotoProcessor {
         }
         cropped.recycle()
 
-        val finalBitmap = compositeFrameAndDate(developed, film, showDate, timestamp,settings)
+        val finalBitmap = compositeFrameAndDate(developed, film, showDate, timestamp, settings)
         if (finalBitmap !== developed) developed.recycle()
 
-        val savedUri = saveToMediaStore(context, finalBitmap, film, timestamp)
+        val meta = PhotoExifMeta(
+            strength = strength,
+            ratioLabel = ratioMode?.label ?: "原比例",
+            modeLabel = "暗房冲洗"
+        )
+        val savedUri = saveToMediaStore(context, finalBitmap, film, timestamp, meta)
         val thumb = createThumbnail(finalBitmap, 220)
         finalBitmap.recycle()
 
@@ -553,37 +678,81 @@ object RetroCamPhotoProcessor {
         context: Context,
         bitmap: Bitmap,
         film: FilmSpec,
-        timestamp: Long
+        timestamp: Long,
+        exifMeta: PhotoExifMeta = PhotoExifMeta()
     ): Uri? {
-        val timeTag = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date(timestamp))
-        val fileName = "RETRO_${film.lutId.uppercase()}_$timeTag.jpg"
+        // 带毫秒后缀避免快速连拍同秒重名覆盖
+        val timeTag = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(timestamp))
+        val fileName = "RETRO_${film.lutId.uppercase(Locale.US)}_$timeTag.jpg"
 
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            put(MediaStore.Images.Media.DATE_TAKEN, timestamp)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/RetroCam")
-                put(MediaStore.Images.Media.IS_PENDING, 1)
-            }
-        }
-
-        val resolver = context.contentResolver
-        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
-        return try {
-            resolver.openOutputStream(uri)?.use { out ->
+        val tmpFile = File(context.cacheDir, "retro_tmp_${timestamp}_${System.nanoTime()}.jpg")
+        try {
+            tmpFile.outputStream().use { out ->
                 bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                values.clear()
-                values.put(MediaStore.Images.Media.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
+            writeFilmExif(tmpFile, film, timestamp, exifMeta)
+
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                put(MediaStore.Images.Media.DATE_TAKEN, timestamp)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/RetroCam")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
             }
-            uri
+
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+            return try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    tmpFile.inputStream().use { input -> input.copyTo(out) }
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    values.clear()
+                    values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                }
+                uri
+            } catch (e: Exception) {
+                Log.e("RetroCam", "保存到相册失败", e)
+                resolver.delete(uri, null, null)
+                null
+            }
         } catch (e: Exception) {
-            Log.e("RetroCam", "保存到相册失败", e)
-            resolver.delete(uri, null, null)
-            null
+            Log.e("RetroCam", "生成临时 JPEG 失败", e)
+            return null
+        } finally {
+            if (tmpFile.exists()) tmpFile.delete()
+        }
+    }
+
+    /** 将胶卷品牌、型号、影响度、画幅与模式写入成片 EXIF，导出到电脑或相册均可溯源 */
+    private fun writeFilmExif(
+        file: File,
+        film: FilmSpec,
+        timestamp: Long,
+        meta: PhotoExifMeta
+    ) {
+        try {
+            val exif = ExifInterface(file.absolutePath)
+            val dateTime = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date(timestamp))
+            val pct = (meta.strength * 100f).roundToInt()
+            val note = "RetroCam | ${film.brand} ${film.name} ISO${film.iso} | $pct% | ${meta.ratioLabel} | ${meta.modeLabel}"
+
+            exif.setAttribute(ExifInterface.TAG_MAKE, film.brand)
+            exif.setAttribute(ExifInterface.TAG_MODEL, film.name)
+            exif.setAttribute(ExifInterface.TAG_DATETIME, dateTime)
+            exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                exif.setAttribute(ExifInterface.TAG_SOFTWARE, "RetroCam")
+                exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, dateTime)
+                exif.setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, note)
+                exif.setAttribute(ExifInterface.TAG_USER_COMMENT, note)
+            }
+            exif.saveAttributes()
+        } catch (e: Exception) {
+            Log.w("RetroCam", "写入 EXIF 胶卷备注失败（不影响保存成片）", e)
         }
     }
 
